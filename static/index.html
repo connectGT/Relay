@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Relay · Personal Workspace</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/styles.css?v=relay4" />
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js" defer></script>
+  <script src="/static/app.js?v=relay4" defer></script>
+</head>
+<body>
+  <div class="app-layout">
+    <!-- Left Slim Sidebar (220px) -->
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand">
+          <div class="brand-icon">R</div>
+          <span class="brand-name">Relay</span>
+        </div>
+
+        <nav class="nav-list" aria-label="Workspace navigation">
+          <button class="nav-item active" data-view="today">
+            <span class="nav-label">Today</span>
+            <span class="nav-count" id="countToday">0</span>
+          </button>
+          <button class="nav-item" data-view="tasks">
+            <span class="nav-label">Tasks</span>
+            <span class="nav-count" id="countTasks">0</span>
+          </button>
+          <button class="nav-item" data-view="reminders">
+            <span class="nav-label">Reminders</span>
+            <span class="nav-count" id="countReminders">0</span>
+          </button>
+          <button class="nav-item" data-view="notes">
+            <span class="nav-label">Notes</span>
+            <span class="nav-count" id="countNotes">0</span>
+          </button>
+          <button class="nav-item" data-view="activity">
+            <span class="nav-label">Activity Log</span>
+            <span class="nav-count" id="countActivity">0</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="router-box">
+          <div class="router-header">
+            <span class="status-dot" id="privacyDot"></span>
+            <span class="router-title">Privacy Router</span>
+          </div>
+          <select id="routingModeSelect" class="router-select" aria-label="Privacy routing mode">
+            <option value="auto">Auto (Local + Cloud)</option>
+            <option value="local">Local Only (0B sent)</option>
+            <option value="cloud">Cloud + PII Scrub</option>
+          </select>
+          <div id="routerStatusLabel" class="router-meta">Checking engine...</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Main Workspace -->
+    <section class="workspace">
+      <header class="workspace-header">
+        <div class="header-left">
+          <h1 id="viewTitle" class="view-title">Today</h1>
+          <span id="viewSubtitle" class="view-subtitle"></span>
+        </div>
+
+        <div class="header-controls">
+          <input
+            id="workspaceSearch"
+            type="search"
+            class="search-input"
+            placeholder="Filter items..."
+          />
+          <button id="cmdBarBtn" class="btn-subtle" type="button" title="Command bar (Ctrl+K)">
+            <span>⌘K</span>
+          </button>
+          <button id="newItemBtn" class="btn-primary" type="button">+ New</button>
+          <button id="themeToggleBtn" class="btn-subtle" type="button" title="Toggle Light / Dark theme">☾ Dark</button>
+          <button id="traceToggleBtn" class="btn-subtle" type="button">Trace</button>
+          <button id="copilotToggleBtn" class="btn-subtle" type="button">Copilot</button>
+        </div>
+      </header>
+
+      <main id="workspaceContent" class="workspace-body"></main>
+    </section>
+
+    <!-- Right Collapsible Copilot Pane -->
+    <aside id="copilotPane" class="copilot">
+      <div class="copilot-header">
+        <div>
+          <h2 class="copilot-title">Copilot</h2>
+          <p class="copilot-sub">Private local &amp; scrubbed cloud routing</p>
+        </div>
+        <div class="copilot-actions">
+          <button id="clearChatBtn" class="btn-text" type="button">Clear</button>
+          <button id="collapseCopilotBtn" class="btn-icon" type="button" title="Collapse Copilot">×</button>
+        </div>
+      </div>
+
+      <div id="copilotMessages" class="copilot-messages">
+        <div class="cp-msg assistant">
+          <div class="cp-bubble">
+            Ask me to capture notes, schedule reminders, manage tasks, or undo changes. Sensitive details stay local automatically, and deletions wait for your confirmation.
+          </div>
+        </div>
+      </div>
+
+      <div class="copilot-suggestions">
+        <button class="suggestion-pill" data-prompt="Add high priority task Finalize project presentation">Add task</button>
+        <button class="suggestion-pill" data-prompt="Remind me to review slides in 15 minutes">Set reminder</button>
+        <button class="suggestion-pill" data-prompt="Save note Contact: Send draft to alex@example.com">Test privacy route</button>
+      </div>
+
+      <form id="copilotForm" class="copilot-input-wrap">
+        <input
+          id="copilotInput"
+          type="text"
+          class="copilot-input"
+          placeholder="Message Relay..."
+          autocomplete="off"
+          required
+        />
+        <button id="copilotSendBtn" type="submit" class="btn-primary">Send</button>
+      </form>
+    </aside>
+  </div>
+
+  <!-- Developer / Trace Drawer -->
+  <aside id="traceDrawer" class="trace-drawer hidden" aria-hidden="true">
+    <div class="trace-header">
+      <div>
+        <h3>Execution &amp; Router Trace</h3>
+        <p class="trace-sub">Routing decisions, PII scrubbing, external bytes, and tool steps</p>
+      </div>
+      <button id="closeTraceBtn" class="btn-icon" type="button">×</button>
+    </div>
+    <div id="traceList" class="trace-body"></div>
+  </aside>
+
+  <!-- Create / Edit Modal -->
+  <div id="itemModalBackdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div id="itemModal" class="modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h3 id="itemModalTitle">New Item</h3>
+        <button id="closeModalBtn" class="btn-icon" type="button">×</button>
+      </div>
+      <div id="modalTypeSwitch" class="segmented">
+        <button type="button" class="seg-btn active" data-kind="task">Task</button>
+        <button type="button" class="seg-btn" data-kind="reminder">Reminder</button>
+        <button type="button" class="seg-btn" data-kind="note">Note</button>
+      </div>
+      <form id="itemForm" class="modal-form">
+        <div id="modalFields"></div>
+        <div class="modal-footer">
+          <button type="button" id="cancelModalBtn" class="btn-subtle">Cancel</button>
+          <button type="submit" class="btn-primary">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Ctrl+K Command Bar -->
+  <div id="cmdBackdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div id="cmdModal" class="modal cmd-modal" role="dialog" aria-modal="true">
+      <input
+        id="cmdInput"
+        type="text"
+        class="cmd-input"
+        placeholder="Jump to view, search tasks, reminders, notes..."
+        autocomplete="off"
+      />
+      <div id="cmdResults" class="cmd-results"></div>
+    </div>
+  </div>
+</body>
+</html>

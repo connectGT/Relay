@@ -1,0 +1,900 @@
+"""SQLite persistence for Relay with FTS5 search, reversible audit log, HITL approvals, and traces."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterator
+
+
+VALID_PRIORITIES = ("low", "medium", "high")
+VALID_STATUSES = ("todo", "done")
+
+
+def now_iso() -> str:
+    """Return current local timestamp formatted as YYYY-MM-DDTHH:MM:SS."""
+    return datetime.now().replace(microsecond=0).isoformat()
+
+
+class Database:
+    """Thread-safe SQLite store backing workspace entities, undo snapshots, approvals, and traces."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.is_memory = str(db_path) == ":memory:"
+        self.db_path = Path(":memory:") if self.is_memory else Path(db_path)
+        self._lock = threading.RLock()
+        self._mem_conn: sqlite3.Connection | None = None
+
+        if self.is_memory:
+            self._mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
+            self._mem_conn.row_factory = sqlite3.Row
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        self.init_db()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            if self.is_memory:
+                assert self._mem_conn is not None
+                yield self._mem_conn
+                self._mem_conn.commit()
+                return
+
+            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def init_db(self) -> None:
+        """Create tables, FTS5 index, and safe column migrations."""
+        with self._connect() as conn:
+            if not self.is_memory:
+                conn.execute("PRAGMA journal_mode = WAL;")
+
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS notes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+                    note_id UNINDEXED,
+                    title,
+                    content,
+                    tags
+                );
+
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message TEXT NOT NULL,
+                    remind_at TEXT NOT NULL,
+                    is_done INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    priority TEXT NOT NULL DEFAULT 'medium',
+                    status TEXT NOT NULL DEFAULT 'todo',
+                    due_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL DEFAULT 'default',
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tool_events TEXT NOT NULL DEFAULT '[]',
+                    meta TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS action_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entity_type TEXT NOT NULL,
+                    entity_id INTEGER NOT NULL,
+                    action TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    before_state TEXT,
+                    after_state TEXT,
+                    undone INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS pending_approvals (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL DEFAULT 'default',
+                    tool_name TEXT NOT NULL,
+                    arguments TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS trace_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL DEFAULT 'default',
+                    route TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    pii_count INTEGER NOT NULL DEFAULT 0,
+                    pii_types TEXT NOT NULL DEFAULT '[]',
+                    bytes_sent INTEGER NOT NULL DEFAULT 0,
+                    latency_ms REAL NOT NULL DEFAULT 0.0,
+                    steps TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+
+            chat_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(chat_messages)").fetchall()
+            }
+            if "meta" not in chat_cols:
+                conn.execute(
+                    "ALTER TABLE chat_messages ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'"
+                )
+
+            # Backfill FTS5 if notes already exist
+            notes_count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+            fts_count = conn.execute("SELECT COUNT(*) FROM notes_fts").fetchone()[0]
+            if notes_count > 0 and fts_count == 0:
+                for row in conn.execute("SELECT * FROM notes").fetchall():
+                    self._sync_note_fts(conn, row)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._mem_conn is not None:
+                self._mem_conn.close()
+                self._mem_conn = None
+
+    # ------------------------------------------------------------------
+    # Internal serializers & audit helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _note_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "content": row["content"],
+            "tags": json.loads(row["tags"] or "[]"),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _reminder_dict(row: sqlite3.Row, ref_now: str | None = None) -> dict[str, Any]:
+        now = ref_now or now_iso()
+        is_done = bool(row["is_done"])
+        return {
+            "id": row["id"],
+            "message": row["message"],
+            "remind_at": row["remind_at"],
+            "is_done": is_done,
+            "is_overdue": (not is_done) and (row["remind_at"] <= now),
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _task_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "priority": row["priority"],
+            "status": row["status"],
+            "due_at": row["due_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _sync_note_fts(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+        tags_text = " ".join(json.loads(row["tags"] or "[]"))
+        conn.execute("DELETE FROM notes_fts WHERE note_id = ?", (row["id"],))
+        conn.execute(
+            "INSERT INTO notes_fts (note_id, title, content, tags) VALUES (?, ?, ?, ?)",
+            (row["id"], row["title"], row["content"], tags_text),
+        )
+
+    @staticmethod
+    def _record_action(
+        conn: sqlite3.Connection,
+        entity_type: str,
+        entity_id: int,
+        action: str,
+        summary: str,
+        before_state: dict[str, Any] | None = None,
+        after_state: dict[str, Any] | None = None,
+    ) -> int:
+        cur = conn.execute(
+            """
+            INSERT INTO action_log (entity_type, entity_id, action, summary, before_state, after_state, undone, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                entity_type,
+                entity_id,
+                action,
+                summary,
+                json.dumps(before_state) if before_state is not None else None,
+                json.dumps(after_state) if after_state is not None else None,
+                now_iso(),
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+    # ------------------------------------------------------------------
+    # Notes CRUD & FTS5 search
+    # ------------------------------------------------------------------
+    def create_note(
+        self, title: str, content: str, tags: list[str] | None = None
+    ) -> tuple[dict[str, Any], int]:
+        clean_tags = _normalize_tags(tags)
+        ts = now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO notes (title, content, tags, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (title.strip(), content.strip(), json.dumps(clean_tags), ts, ts),
+            )
+            row = conn.execute("SELECT * FROM notes WHERE id = ?", (cur.lastrowid,)).fetchone()
+            assert row is not None
+            self._sync_note_fts(conn, row)
+            note = self._note_dict(row)
+            action_id = self._record_action(
+                conn, "note", note["id"], "create", f"Saved note '{note['title']}'", after_state=note
+            )
+        return note, action_id
+
+    def get_note(self, note_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+        return self._note_dict(row) if row else None
+
+    def search_notes(self, query: str = "") -> list[dict[str, Any]]:
+        clean = query.strip()
+        with self._connect() as conn:
+            if not clean:
+                rows = conn.execute("SELECT * FROM notes ORDER BY updated_at DESC, id DESC").fetchall()
+                return [self._note_dict(r) for r in rows]
+
+            tokens = re.findall(r"[A-Za-z0-9_]+", clean)
+            if tokens:
+                expr = " OR ".join(f"{t}*" for t in tokens)
+                try:
+                    fts_rows = conn.execute(
+                        """
+                        SELECT n.*
+                        FROM notes_fts f
+                        JOIN notes n ON n.id = f.note_id
+                        WHERE notes_fts MATCH ?
+                        ORDER BY bm25(notes_fts, 2.0, 1.0, 1.5), n.id DESC
+                        """,
+                        (expr,),
+                    ).fetchall()
+                    if fts_rows:
+                        return [self._note_dict(r) for r in fts_rows]
+                except sqlite3.OperationalError:
+                    pass
+
+            like = f"%{clean}%"
+            rows = conn.execute(
+                "SELECT * FROM notes WHERE title LIKE ? OR content LIKE ? OR tags LIKE ? ORDER BY id DESC",
+                (like, like, like),
+            ).fetchall()
+            return [self._note_dict(r) for r in rows]
+
+    def update_note(
+        self,
+        note_id: int,
+        title: str | None = None,
+        content: str | None = None,
+        tags: list[str] | None = None,
+    ) -> tuple[dict[str, Any], int] | None:
+        existing = self.get_note(note_id)
+        if not existing:
+            return None
+        new_title = title.strip() if title is not None else existing["title"]
+        new_content = content.strip() if content is not None else existing["content"]
+        new_tags = _normalize_tags(tags) if tags is not None else existing["tags"]
+        ts = now_iso()
+
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE notes SET title = ?, content = ?, tags = ?, updated_at = ? WHERE id = ?",
+                (new_title, new_content, json.dumps(new_tags), ts, note_id),
+            )
+            row = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+            assert row is not None
+            self._sync_note_fts(conn, row)
+            updated = self._note_dict(row)
+            action_id = self._record_action(
+                conn,
+                "note",
+                note_id,
+                "update",
+                f"Updated note '{updated['title']}'",
+                before_state=existing,
+                after_state=updated,
+            )
+        return updated, action_id
+
+    def delete_note(self, note_id: int) -> tuple[bool, int]:
+        existing = self.get_note(note_id)
+        if not existing:
+            return False, 0
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+            conn.execute("DELETE FROM notes_fts WHERE note_id = ?", (note_id,))
+            if cur.rowcount > 0:
+                action_id = self._record_action(
+                    conn,
+                    "note",
+                    note_id,
+                    "delete",
+                    f"Deleted note '{existing['title']}'",
+                    before_state=existing,
+                )
+                return True, action_id
+        return False, 0
+
+    # ------------------------------------------------------------------
+    # Reminders CRUD
+    # ------------------------------------------------------------------
+    def create_reminder(self, message: str, remind_at: str) -> tuple[dict[str, Any], int]:
+        ts = now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO reminders (message, remind_at, is_done, created_at) VALUES (?, ?, 0, ?)",
+                (message.strip(), remind_at, ts),
+            )
+            row = conn.execute("SELECT * FROM reminders WHERE id = ?", (cur.lastrowid,)).fetchone()
+            assert row is not None
+            rem = self._reminder_dict(row, ts)
+            action_id = self._record_action(
+                conn,
+                "reminder",
+                rem["id"],
+                "create",
+                f"Scheduled reminder '{rem['message']}'",
+                after_state=rem,
+            )
+        return rem, action_id
+
+    def get_reminder(self, reminder_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+        return self._reminder_dict(row) if row else None
+
+    def list_reminders(
+        self, include_done: bool = False, only_due: bool = False
+    ) -> list[dict[str, Any]]:
+        now = now_iso()
+        sql = "SELECT * FROM reminders WHERE 1=1"
+        params: list[Any] = []
+        if not include_done:
+            sql += " AND is_done = 0"
+        if only_due:
+            sql += " AND is_done = 0 AND remind_at <= ?"
+            params.append(now)
+        sql += " ORDER BY is_done ASC, remind_at ASC, id ASC"
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._reminder_dict(r, now) for r in rows]
+
+    def update_reminder(
+        self, reminder_id: int, message: str | None = None, remind_at: str | None = None
+    ) -> tuple[dict[str, Any], int] | None:
+        existing = self.get_reminder(reminder_id)
+        if not existing:
+            return None
+        new_msg = message.strip() if message is not None else existing["message"]
+        new_at = remind_at if remind_at is not None else existing["remind_at"]
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE reminders SET message = ?, remind_at = ? WHERE id = ?",
+                (new_msg, new_at, reminder_id),
+            )
+            row = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+            assert row is not None
+            updated = self._reminder_dict(row)
+            action_id = self._record_action(
+                conn,
+                "reminder",
+                reminder_id,
+                "update",
+                f"Updated reminder '{updated['message']}'",
+                before_state=existing,
+                after_state=updated,
+            )
+        return updated, action_id
+
+    def complete_reminder(self, reminder_id: int) -> tuple[dict[str, Any], int] | None:
+        existing = self.get_reminder(reminder_id)
+        if not existing:
+            return None
+        with self._connect() as conn:
+            conn.execute("UPDATE reminders SET is_done = 1 WHERE id = ?", (reminder_id,))
+            row = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+            assert row is not None
+            done = self._reminder_dict(row)
+            action_id = self._record_action(
+                conn,
+                "reminder",
+                reminder_id,
+                "complete",
+                f"Completed reminder '{done['message']}'",
+                before_state=existing,
+                after_state=done,
+            )
+        return done, action_id
+
+    def delete_reminder(self, reminder_id: int) -> tuple[bool, int]:
+        existing = self.get_reminder(reminder_id)
+        if not existing:
+            return False, 0
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+            if cur.rowcount > 0:
+                action_id = self._record_action(
+                    conn,
+                    "reminder",
+                    reminder_id,
+                    "delete",
+                    f"Deleted reminder '{existing['message']}'",
+                    before_state=existing,
+                )
+                return True, action_id
+        return False, 0
+
+    # ------------------------------------------------------------------
+    # Tasks CRUD
+    # ------------------------------------------------------------------
+    def create_task(
+        self, title: str, priority: str = "medium", due_at: str | None = None
+    ) -> tuple[dict[str, Any], int]:
+        prio = priority.strip().lower()
+        if prio not in VALID_PRIORITIES:
+            raise ValueError(f"Priority must be one of {VALID_PRIORITIES}")
+        ts = now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO tasks (title, priority, status, due_at, created_at, updated_at) VALUES (?, ?, 'todo', ?, ?, ?)",
+                (title.strip(), prio, due_at, ts, ts),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone()
+            assert row is not None
+            task = self._task_dict(row)
+            action_id = self._record_action(
+                conn,
+                "task",
+                task["id"],
+                "create",
+                f"Created task '{task['title']}'",
+                after_state=task,
+            )
+        return task, action_id
+
+    def get_task(self, task_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return self._task_dict(row) if row else None
+
+    def list_tasks(
+        self, status: str | None = None, priority: str | None = None, query: str = ""
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM tasks WHERE 1=1"
+        params: list[Any] = []
+        if status:
+            st = status.strip().lower()
+            if st not in VALID_STATUSES:
+                raise ValueError(f"Status must be one of {VALID_STATUSES}")
+            sql += " AND status = ?"
+            params.append(st)
+        if priority:
+            pr = priority.strip().lower()
+            if pr not in VALID_PRIORITIES:
+                raise ValueError(f"Priority must be one of {VALID_PRIORITIES}")
+            sql += " AND priority = ?"
+            params.append(pr)
+        if query.strip():
+            sql += " AND title LIKE ?"
+            params.append(f"%{query.strip()}%")
+        sql += " ORDER BY CASE status WHEN 'todo' THEN 0 ELSE 1 END, CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, COALESCE(due_at, '9999-12-31T23:59:59') ASC, id DESC"
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._task_dict(r) for r in rows]
+
+    def update_task(
+        self,
+        task_id: int,
+        title: str | None = None,
+        priority: str | None = None,
+        status: str | None = None,
+        due_at: str | None = None,
+    ) -> tuple[dict[str, Any], int] | None:
+        existing = self.get_task(task_id)
+        if not existing:
+            return None
+        new_title = title.strip() if title is not None else existing["title"]
+        new_prio = priority.strip().lower() if priority is not None else existing["priority"]
+        new_status = status.strip().lower() if status is not None else existing["status"]
+        if new_prio not in VALID_PRIORITIES:
+            raise ValueError(f"Priority must be one of {VALID_PRIORITIES}")
+        if new_status not in VALID_STATUSES:
+            raise ValueError(f"Status must be one of {VALID_STATUSES}")
+        new_due = due_at if due_at is not None else existing["due_at"]
+        ts = now_iso()
+
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE tasks SET title = ?, priority = ?, status = ?, due_at = ?, updated_at = ? WHERE id = ?",
+                (new_title, new_prio, new_status, new_due, ts, task_id),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            assert row is not None
+            updated = self._task_dict(row)
+            action_id = self._record_action(
+                conn,
+                "task",
+                task_id,
+                "update",
+                f"Updated task '{updated['title']}' ({updated['status']})",
+                before_state=existing,
+                after_state=updated,
+            )
+        return updated, action_id
+
+    def delete_task(self, task_id: int) -> tuple[bool, int]:
+        existing = self.get_task(task_id)
+        if not existing:
+            return False, 0
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            if cur.rowcount > 0:
+                action_id = self._record_action(
+                    conn,
+                    "task",
+                    task_id,
+                    "delete",
+                    f"Deleted task '{existing['title']}'",
+                    before_state=existing,
+                )
+                return True, action_id
+        return False, 0
+
+    # ------------------------------------------------------------------
+    # Audit Log, Undo & HITL Pending Approvals
+    # ------------------------------------------------------------------
+    def list_audit_log(self, limit: int = 40) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM action_log ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "entity_type": r["entity_type"],
+                "entity_id": r["entity_id"],
+                "action": r["action"],
+                "summary": r["summary"],
+                "undone": bool(r["undone"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def undo_action(self, action_id: int | None = None) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            if action_id is not None:
+                log_row = conn.execute(
+                    "SELECT * FROM action_log WHERE id = ? AND undone = 0", (action_id,)
+                ).fetchone()
+            else:
+                log_row = conn.execute(
+                    "SELECT * FROM action_log WHERE undone = 0 ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+
+            if not log_row:
+                return None
+
+            etype = log_row["entity_type"]
+            eid = int(log_row["entity_id"])
+            action = log_row["action"]
+            before = json.loads(log_row["before_state"]) if log_row["before_state"] else None
+
+            if etype == "note":
+                if action == "create":
+                    conn.execute("DELETE FROM notes WHERE id = ?", (eid,))
+                    conn.execute("DELETE FROM notes_fts WHERE note_id = ?", (eid,))
+                elif action == "delete" and before:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO notes (id, title, content, tags, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            before["id"],
+                            before["title"],
+                            before["content"],
+                            json.dumps(before.get("tags", [])),
+                            before["created_at"],
+                            before["updated_at"],
+                        ),
+                    )
+                    restored = conn.execute("SELECT * FROM notes WHERE id = ?", (before["id"],)).fetchone()
+                    if restored:
+                        self._sync_note_fts(conn, restored)
+                elif action == "update" and before:
+                    conn.execute(
+                        "UPDATE notes SET title = ?, content = ?, tags = ?, updated_at = ? WHERE id = ?",
+                        (
+                            before["title"],
+                            before["content"],
+                            json.dumps(before.get("tags", [])),
+                            before["updated_at"],
+                            eid,
+                        ),
+                    )
+                    restored = conn.execute("SELECT * FROM notes WHERE id = ?", (eid,)).fetchone()
+                    if restored:
+                        self._sync_note_fts(conn, restored)
+
+            elif etype == "reminder":
+                if action == "create":
+                    conn.execute("DELETE FROM reminders WHERE id = ?", (eid,))
+                elif action == "delete" and before:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO reminders (id, message, remind_at, is_done, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            before["id"],
+                            before["message"],
+                            before["remind_at"],
+                            1 if before.get("is_done") else 0,
+                            before["created_at"],
+                        ),
+                    )
+                elif action in ("update", "complete") and before:
+                    conn.execute(
+                        "UPDATE reminders SET message = ?, remind_at = ?, is_done = ? WHERE id = ?",
+                        (before["message"], before["remind_at"], 1 if before.get("is_done") else 0, eid),
+                    )
+
+            elif etype == "task":
+                if action == "create":
+                    conn.execute("DELETE FROM tasks WHERE id = ?", (eid,))
+                elif action == "delete" and before:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO tasks (id, title, priority, status, due_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            before["id"],
+                            before["title"],
+                            before["priority"],
+                            before["status"],
+                            before.get("due_at"),
+                            before["created_at"],
+                            before["updated_at"],
+                        ),
+                    )
+                elif action == "update" and before:
+                    conn.execute(
+                        "UPDATE tasks SET title = ?, priority = ?, status = ?, due_at = ?, updated_at = ? WHERE id = ?",
+                        (
+                            before["title"],
+                            before["priority"],
+                            before["status"],
+                            before.get("due_at"),
+                            before["updated_at"],
+                            eid,
+                        ),
+                    )
+
+            conn.execute("UPDATE action_log SET undone = 1 WHERE id = ?", (log_row["id"],))
+            return {
+                "id": log_row["id"],
+                "entity_type": etype,
+                "entity_id": eid,
+                "action": action,
+                "summary": log_row["summary"],
+            }
+
+    def create_pending_approval(
+        self, tool_name: str, arguments: dict[str, Any], summary: str, session_id: str = "default"
+    ) -> dict[str, Any]:
+        approval_id = uuid.uuid4().hex[:10]
+        ts = now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO pending_approvals (id, session_id, tool_name, arguments, summary, status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                (approval_id, session_id, tool_name, json.dumps(arguments), summary, ts),
+            )
+        return {
+            "id": approval_id,
+            "session_id": session_id,
+            "tool_name": tool_name,
+            "arguments": arguments,
+            "summary": summary,
+            "status": "pending",
+            "created_at": ts,
+        }
+
+    def get_pending_approval(self, approval_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM pending_approvals WHERE id = ?", (approval_id,)
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row["id"],
+            "session_id": row["session_id"],
+            "tool_name": row["tool_name"],
+            "arguments": json.loads(row["arguments"]),
+            "summary": row["summary"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+        }
+
+    def resolve_pending_approval(self, approval_id: str, status: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE pending_approvals SET status = ? WHERE id = ?", (status, approval_id)
+            )
+
+    def record_trace(self, trace: dict[str, Any], session_id: str = "default") -> dict[str, Any]:
+        ts = now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO trace_events (session_id, route, provider, model, reason, pii_count, pii_types, bytes_sent, latency_ms, steps, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    trace["route"],
+                    trace["provider"],
+                    trace["model"],
+                    trace["reason"],
+                    int(trace.get("pii_count", 0)),
+                    json.dumps(trace.get("pii_types", [])),
+                    int(trace.get("bytes_sent", 0)),
+                    float(trace.get("latency_ms", 0.0)),
+                    json.dumps(trace.get("steps", [])),
+                    ts,
+                ),
+            )
+            trace_id = int(cur.lastrowid or 0)
+        return {**trace, "id": trace_id, "created_at": ts}
+
+    def list_traces(self, session_id: str = "default", limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM trace_events WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "route": r["route"],
+                "provider": r["provider"],
+                "model": r["model"],
+                "reason": r["reason"],
+                "pii_count": r["pii_count"],
+                "pii_types": json.loads(r["pii_types"] or "[]"),
+                "bytes_sent": r["bytes_sent"],
+                "latency_ms": r["latency_ms"],
+                "steps": json.loads(r["steps"] or "[]"),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # Chat History & Today Brief
+    # ------------------------------------------------------------------
+    def append_chat_message(
+        self,
+        role: str,
+        content: str,
+        tool_events: list[dict[str, Any]] | None = None,
+        meta: dict[str, Any] | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        ts = now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO chat_messages (session_id, role, content, tool_events, meta, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (session_id, role, content, json.dumps(tool_events or []), json.dumps(meta or {}), ts),
+            )
+            msg_id = int(cur.lastrowid or 0)
+        return {
+            "id": msg_id,
+            "role": role,
+            "content": content,
+            "tool_events": tool_events or [],
+            "meta": meta or {},
+            "created_at": ts,
+        }
+
+    def get_chat_history(self, session_id: str = "default", limit: int = 24) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM (SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                (session_id, limit),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "role": r["role"],
+                "content": r["content"],
+                "tool_events": json.loads(r["tool_events"] or "[]"),
+                "meta": json.loads(r["meta"] or "{}") if "meta" in r.keys() else {},
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def clear_chat_history(self, session_id: str = "default") -> int:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM trace_events WHERE session_id = ?", (session_id,))
+            return conn.execute(
+                "DELETE FROM chat_messages WHERE session_id = ?", (session_id,)
+            ).rowcount
+
+    def get_today_overview(self) -> dict[str, Any]:
+        today_prefix = datetime.now().strftime("%Y-%m-%d")
+        active_reminders = self.list_reminders(include_done=False)
+        overdue = [r for r in active_reminders if r["is_overdue"]]
+        today_rems = [
+            r for r in active_reminders if not r["is_overdue"] and r["remind_at"].startswith(today_prefix)
+        ]
+        open_tasks = self.list_tasks(status="todo")
+        notes = self.search_notes()
+        return {
+            "date": today_prefix,
+            "overdue_reminders": overdue,
+            "today_reminders": today_rems,
+            "upcoming_reminders": [r for r in active_reminders if not r["is_overdue"]][:6],
+            "open_tasks": open_tasks,
+            "recent_notes": notes[:4],
+            "counts": {
+                "tasks_open": len(open_tasks),
+                "reminders_pending": len(active_reminders),
+                "reminders_overdue": len(overdue),
+                "notes": len(notes),
+            },
+        }
+
+
+def _normalize_tags(tags: list[str] | str | None) -> list[str]:
+    if not tags:
+        return []
+    raw = tags.split(",") if isinstance(tags, str) else tags
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in raw:
+        t = str(item).strip()
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            cleaned.append(t)
+    return cleaned

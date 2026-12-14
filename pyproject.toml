@@ -1,0 +1,18 @@
+[project]
+name = "ai-personal-assistant"
+version = "1.0.0"
+description = "Simple AI-powered personal assistant using Python, LLM tool calling, and SQLite"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27.0",
+    "python-dotenv>=1.0.1",
+    "python-dateutil>=2.9.0",
+    "rich>=13.7.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
