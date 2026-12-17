@@ -3,16 +3,21 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#18181B" />
   <title>Relay · Personal Workspace</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png" />
+  <link rel="apple-touch-icon" href="/static/icon-192.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/static/styles.css?v=relay8" />
+  <link rel="stylesheet" href="/static/styles.css?v=relay9" />
   <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js" defer></script>
-  <script src="/static/app.js?v=relay8" defer></script>
+  <script src="/static/offline.js?v=relay9" defer></script>
+  <script src="/static/app.js?v=relay9" defer></script>
 </head>
 <body>
   <div class="app-layout">
@@ -66,6 +71,7 @@
           <button id="alertsPermBtn" type="button" class="sidebar-mini-btn" title="Enable browser desktop alerts for due reminders">🔔 Alerts</button>
           <a href="/api/export/calendar.ics" download="relay-schedule.ics" class="sidebar-mini-btn" title="Download Google Calendar / iCal (.ics)">📅 .ics</a>
         </div>
+        <button id="installAppBtn" type="button" class="sidebar-mini-btn full-width hidden" title="Install Relay as an offline-ready app">📲 Install App</button>
 
         <div class="router-box">
           <div class="router-header">
@@ -107,6 +113,11 @@
           <button id="copilotToggleBtn" class="btn-subtle" type="button">Copilot</button>
         </div>
       </header>
+
+      <div id="offlineBanner" class="offline-banner hidden" role="status">
+        <span id="offlineBannerText">Offline mode · Changes queued locally</span>
+        <button id="retrySyncBtn" type="button" class="undo-inline">Retry Sync</button>
+      </div>
 
       <main id="workspaceContent" class="workspace-body"></main>
     </section>

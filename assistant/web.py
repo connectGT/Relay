@@ -117,8 +117,8 @@ def create_app(
     @application.middleware("http")
     async def no_cache_assets(request: Request, call_next: Any) -> Response:
         response = await call_next(request)
-        if request.url.path == "/" or request.url.path.startswith("/static/"):
-            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        if request.url.path in ("/", "/sw.js", "/manifest.json") or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
             response.headers["Pragma"] = "no-cache"
         return response
 
@@ -126,8 +126,26 @@ def create_app(
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    @application.get("/manifest.json", include_in_schema=False)
+    def manifest() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "manifest.json",
+            media_type="application/manifest+json",
+        )
+
+    @application.get("/sw.js", include_in_schema=False)
+    def service_worker() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "sw.js",
+            media_type="application/javascript",
+            headers={"Service-Worker-Allowed": "/"},
+        )
+
     @application.get("/favicon.ico", include_in_schema=False)
     def favicon() -> Response:
+        icon_path = STATIC_DIR / "icon-192.png"
+        if icon_path.exists():
+            return FileResponse(icon_path, media_type="image/png")
         return Response(status_code=204)
 
     @application.get("/api/health")

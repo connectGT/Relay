@@ -535,6 +535,27 @@ body {
   border-color: transparent;
 }
 
+.badge.queued {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: transparent;
+}
+
+.offline-banner {
+  margin: 10px 22px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
 .row-actions {
   display: flex;
   align-items: center;

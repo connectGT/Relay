@@ -7,6 +7,8 @@ const state = {
   copilotOpen: true,
   traceOpen: false,
   planOpen: false,
+  isOffline: false,
+  pendingSyncCount: 0,
   modalKind: "task",
   editing: null,
   focus: {
@@ -82,8 +84,13 @@ const alertToastContainer = document.getElementById("alertToastContainer");
 const xrayForm = document.getElementById("xrayForm");
 const xrayInput = document.getElementById("xrayInput");
 const xrayResult = document.getElementById("xrayResult");
+const offlineBanner = document.getElementById("offlineBanner");
+const offlineBannerText = document.getElementById("offlineBannerText");
+const retrySyncBtn = document.getElementById("retrySyncBtn");
+const installAppBtn = document.getElementById("installAppBtn");
 let selectedIngestFile = null;
 let cmdSemanticTimer = null;
+let deferredInstallPrompt = null;
 
 const Motion = {
   get ok() {
@@ -201,14 +208,61 @@ function formatRelativeDate(isoStr) {
   return target.toLocaleDateString([], { month: "short", day: "numeric" }) + `, ${timeLabel}`;
 }
 
+async function updateOfflineBanner() {
+  const outbox = window.RelayOffline ? await window.RelayOffline.getOutbox() : [];
+  state.pendingSyncCount = outbox.length;
+  if (!state.isOffline && outbox.length === 0) {
+    offlineBanner.classList.add("hidden");
+    return;
+  }
+  offlineBanner.classList.remove("hidden");
+  if (state.isOffline) {
+    offlineBannerText.textContent = outbox.length
+      ? `Offline Mode · Showing cached workspace · ${outbox.length} change(s) queued to sync`
+      : "Offline Mode · Server unreachable (showing cached IndexedDB workspace)";
+  } else {
+    offlineBannerText.textContent = `Reconnected · ${outbox.length} queued change(s) pending sync`;
+  }
+}
+
 async function api(path, options = {}) {
-  const resp = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-    ...options,
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.detail || `Request failed (${resp.status})`);
-  return data;
+  const method = String(options.method || "GET").toUpperCase();
+  const isMutation = ["POST", "PATCH", "DELETE"].includes(method);
+
+  try {
+    if (!navigator.onLine && isMutation && window.RelayOffline) {
+      throw new TypeError("Browser is offline");
+    }
+    const resp = await fetch(path, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.detail || `Request failed (${resp.status})`);
+    if (state.isOffline) {
+      state.isOffline = false;
+      await updateOfflineBanner();
+    }
+    return data;
+  } catch (err) {
+    const isNetworkErr = err instanceof TypeError || !navigator.onLine;
+    if (isNetworkErr && isMutation && window.RelayOffline) {
+      let body = {};
+      if (typeof options.body === "string" && options.body) {
+        try {
+          body = JSON.parse(options.body);
+        } catch {
+          body = {};
+        }
+      }
+      const res = await window.RelayOffline.applyOfflineMutation(state.data, method, path, body);
+      state.isOffline = true;
+      state.data = res.snapshot;
+      await updateOfflineBanner();
+      return res.response;
+    }
+    throw err;
+  }
 }
 
 function applyTheme(theme) {
@@ -238,7 +292,13 @@ function updateSidebarCounts() {
   }
   const cloudReady = h.cloud_configured ? `Cloud: ${h.cloud_provider}` : "Cloud: off";
   const localName = h.local_model ? `${h.local_provider} (${h.local_model})` : (h.local_provider || "local");
-  routerStatusLabel.textContent = `Local: ${localName} · ${cloudReady}`;
+  if (state.isOffline) {
+    routerStatusLabel.textContent = state.pendingSyncCount
+      ? `Offline · IndexedDB (${state.pendingSyncCount} queued)`
+      : "Offline · IndexedDB cache";
+  } else {
+    routerStatusLabel.textContent = `Local: ${localName} · ${cloudReady}`;
+  }
   privacyDot.classList.toggle("cloud", state.routingMode === "cloud" && !!h.cloud_configured);
   if (overdue > 0) {
     document.title = `(${overdue}) Relay · Personal Workspace`;
@@ -248,13 +308,38 @@ function updateSidebarCounts() {
 }
 
 async function syncState({ renderChat = false } = {}) {
-  const full = await api("/api/state");
+  let full = null;
+  try {
+    if (!navigator.onLine) throw new TypeError("Offline");
+    if (window.RelayOffline) {
+      await window.RelayOffline.flushOutbox();
+    }
+    const resp = await fetch("/api/state", { headers: { "Content-Type": "application/json" } });
+    if (!resp.ok) throw new Error(`Request failed (${resp.status})`);
+    full = await resp.json();
+    state.isOffline = false;
+    if (window.RelayOffline) {
+      await window.RelayOffline.saveSnapshot(full);
+    }
+  } catch (err) {
+    const isNetworkErr = err instanceof TypeError || !navigator.onLine || String(err.message || "").includes("Failed to fetch");
+    if (isNetworkErr && window.RelayOffline) {
+      const cached = await window.RelayOffline.getSnapshot();
+      if (cached) {
+        full = cached;
+        state.isOffline = true;
+      }
+    }
+    if (!full) return;
+  }
+
   state.data = full;
+  await updateOfflineBanner();
   updateSidebarCounts();
   renderCurrentView();
   checkDueReminderAlerts();
   if (state.traceOpen) renderTraces();
-  if (renderChat && full.history.length > 0) {
+  if (renderChat && (full.history || []).length > 0) {
     copilotMessages.innerHTML = "";
     for (const msg of full.history) {
       appendCopilotMessage(msg.role, msg.content, msg.tool_events || [], msg.meta || {}, false);
@@ -332,6 +417,7 @@ function renderTaskRow(t) {
           <div class="row-meta">
             <span class="badge ${escapeHtml(t.priority)}">${escapeHtml(t.priority)}</span>
             ${dueText ? `<span title="${escapeHtml(t.due_at)}">${escapeHtml(dueText)}</span>` : ""}
+            ${t._offline_pending ? `<span class="badge queued">queued</span>` : ""}
           </div>
           ${linksHtml}
         </div>
@@ -361,6 +447,7 @@ function renderReminderRow(r) {
           <div class="row-meta">
             <span title="${escapeHtml(r.remind_at)}">${r.is_overdue ? `Overdue · ${escapeHtml(rel)}` : escapeHtml(rel)}</span>
             ${rec ? `<span class="badge recur">↻ ${escapeHtml(rec)}</span>` : ""}
+            ${r._offline_pending ? `<span class="badge queued">queued</span>` : ""}
           </div>
         </div>
       </div>
@@ -779,58 +866,77 @@ async function streamToCopilot(text) {
   copilotMessages.appendChild(msg);
   Motion.fadeIn(msg, 6);
 
-  const resp = await fetch("/api/chat/stream", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message: text, routing_mode: state.routingMode }),
-  });
-  if (!resp.ok) {
-    bubble.textContent = "Request failed.";
-    return;
-  }
-
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let streamed = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const blocks = buffer.split("\n\n");
-    buffer = blocks.pop() || "";
-
-    for (const block of blocks) {
-      let evType = "message";
-      let dataStr = "";
-      for (const line of block.split("\n")) {
-        if (line.startsWith("event:")) evType = line.slice(6).trim();
-        else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
-      }
-      if (!dataStr) continue;
-      const ev = JSON.parse(dataStr);
-
-      if (evType === "route") {
-        bubble.textContent = ev.route === "cloud" ? "Thinking (cloud, PII scrubbed)..." : "Running locally...";
-      } else if (evType === "tool_result") {
-        chips.appendChild(createExecChip(ev));
-        // Live-update center workspace the millisecond a tool finishes
-        await syncState();
-      } else if (evType === "approval_required") {
-        createApprovalCard(ev.approval, msg);
-      } else if (evType === "token") {
-        streamed += ev.delta;
-        bubble.textContent = streamed;
-      } else if (evType === "done") {
-        bubble.textContent = ev.reply;
-        appendRoutePill(ev.meta, msg);
-        await syncState();
-      } else if (evType === "error") {
-        bubble.textContent = `Error: ${ev.error}`;
-      }
-      copilotMessages.scrollTop = copilotMessages.scrollHeight;
+  try {
+    if (!navigator.onLine) throw new TypeError("Offline");
+    const resp = await fetch("/api/chat/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: text, routing_mode: state.routingMode }),
+    });
+    if (!resp.ok) {
+      bubble.textContent = "Request failed.";
+      return;
     }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let streamed = "";
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() || "";
+
+      for (const block of blocks) {
+        let evType = "message";
+        let dataStr = "";
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) evType = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+        }
+        if (!dataStr) continue;
+        const ev = JSON.parse(dataStr);
+
+        if (evType === "route") {
+          bubble.textContent = ev.route === "cloud" ? "Thinking (cloud, PII scrubbed)..." : "Running locally...";
+        } else if (evType === "tool_result") {
+          chips.appendChild(createExecChip(ev));
+          // Live-update center workspace the millisecond a tool finishes
+          await syncState();
+        } else if (evType === "approval_required") {
+          createApprovalCard(ev.approval, msg);
+        } else if (evType === "token") {
+          streamed += ev.delta;
+          bubble.textContent = streamed;
+        } else if (evType === "done") {
+          bubble.textContent = ev.reply;
+          appendRoutePill(ev.meta, msg);
+          await syncState();
+        } else if (evType === "error") {
+          bubble.textContent = `Error: ${ev.error}`;
+        }
+        copilotMessages.scrollTop = copilotMessages.scrollHeight;
+      }
+    }
+  } catch (err) {
+    const isNetworkErr = err instanceof TypeError || !navigator.onLine;
+    if (isNetworkErr && window.RelayOffline) {
+      state.isOffline = true;
+      const off = await window.RelayOffline.handleOfflineCopilot(text, state.data);
+      state.data = off.snapshot;
+      for (const ev of off.tool_events || []) chips.appendChild(createExecChip(ev));
+      bubble.textContent = off.reply;
+      appendRoutePill(off.meta, msg);
+      await updateOfflineBanner();
+      updateSidebarCounts();
+      renderCurrentView();
+      copilotMessages.scrollTop = copilotMessages.scrollHeight;
+      return;
+    }
+    bubble.textContent = err.message || "Request failed.";
   }
 }
 
@@ -1442,6 +1548,35 @@ xrayForm.addEventListener("submit", async (e) => {
   });
   renderXRayResult(res);
 });
+
+retrySyncBtn.onclick = () => syncState({ renderChat: true });
+
+window.addEventListener("online", () => syncState());
+window.addEventListener("offline", () => {
+  state.isOffline = true;
+  updateOfflineBanner();
+  updateSidebarCounts();
+});
+
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  installAppBtn.classList.remove("hidden");
+});
+
+installAppBtn.onclick = async () => {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  await deferredInstallPrompt.userChoice;
+  deferredInstallPrompt = null;
+  installAppBtn.classList.add("hidden");
+};
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+  });
+}
 
 (async function init() {
   applyTheme(state.theme);

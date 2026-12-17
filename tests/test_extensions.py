@@ -187,3 +187,25 @@ def test_recurring_reminders_advance_undo_and_emit_rrule(tmp_path: Path) -> None
     ics = client.get("/api/export/calendar.ics").text
     assert "RRULE:FREQ=DAILY" in ics
     assert "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR" in ics
+
+
+def test_pwa_manifest_service_worker_and_offline_script(tmp_path: Path) -> None:
+    client = TestClient(create_app(settings=_settings(tmp_path / "pwa.db"), local_client=LocalRuleClient()))
+
+    manifest = client.get("/manifest.json")
+    assert manifest.status_code == 200
+    data = manifest.json()
+    assert data["short_name"] == "Relay"
+    assert data["display"] == "standalone"
+    assert len(data["icons"]) >= 2
+
+    sw = client.get("/sw.js")
+    assert sw.status_code == 200
+    assert sw.headers.get("service-worker-allowed") == "/"
+    assert "relay-shell" in sw.text
+
+    offline_js = client.get("/static/offline.js")
+    assert offline_js.status_code == 200
+    assert "RelayOffline" in offline_js.text
+
+    assert client.get("/favicon.ico").status_code == 200
