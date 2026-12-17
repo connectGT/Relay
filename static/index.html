@@ -10,9 +10,9 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/static/styles.css?v=relay5" />
+  <link rel="stylesheet" href="/static/styles.css?v=relay6" />
   <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js" defer></script>
-  <script src="/static/app.js?v=relay5" defer></script>
+  <script src="/static/app.js?v=relay6" defer></script>
 </head>
 <body>
   <div class="app-layout">
@@ -82,6 +82,7 @@
           <button id="cmdBarBtn" class="btn-subtle" type="button" title="Command bar (Ctrl+K)">
             <span>⌘K</span>
           </button>
+          <button id="importChatBtn" class="btn-subtle" type="button" title="Import WhatsApp .zip / .txt or pasted chat">Import</button>
           <button id="newItemBtn" class="btn-primary" type="button">+ New</button>
           <button id="themeToggleBtn" class="btn-subtle" type="button" title="Toggle Light / Dark theme">☾ Dark</button>
           <button id="traceToggleBtn" class="btn-subtle" type="button">Trace</button>
@@ -178,6 +179,55 @@
         autocomplete="off"
       />
       <div id="cmdResults" class="cmd-results"></div>
+    </div>
+  </div>
+
+  <!-- Import WhatsApp Chat Modal -->
+  <div id="ingestBackdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div id="ingestModal" class="modal ingest-modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div>
+          <h3>Import WhatsApp Chat</h3>
+          <p class="trace-sub">Extract tasks, reminders &amp; notes cleanly — skips already-imported messages on re-export</p>
+        </div>
+        <button id="closeIngestBtn" class="btn-icon" type="button">×</button>
+      </div>
+
+      <form id="ingestForm" class="modal-form">
+        <div id="ingestDropZone" class="drop-zone" tabindex="0">
+          <input id="ingestFileInput" type="file" accept=".zip,.txt,application/zip,text/plain" class="hidden" />
+          <div id="ingestDropPrompt" class="drop-zone-text">
+            <strong>Drop WhatsApp <code>.zip</code> or <code>.txt</code> export</strong>
+            <span>or click to browse from your computer</span>
+          </div>
+          <div id="ingestFilePill" class="file-pill hidden">
+            <span id="ingestFileName"></span>
+            <button id="clearIngestFileBtn" type="button" class="btn-text">Remove</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="ingestTextInput">Or paste chat messages</label>
+          <textarea
+            id="ingestTextInput"
+            rows="4"
+            placeholder="12/17/26, 20:30 - Anany: Submit project slides tomorrow at 11am&#10;12/17/26, 20:31 - Guru: Remember to test live demo in 30 minutes"
+          ></textarea>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="ingestDedupCheck" type="checkbox" checked />
+          <span>Skip previously imported messages (prevents duplicate tasks when re-exporting)</span>
+        </label>
+
+        <div id="ingestFeedback" class="ingest-feedback hidden"></div>
+        <div id="ingestRecentList" class="ingest-recent"></div>
+
+        <div class="modal-footer">
+          <button type="button" id="cancelIngestBtn" class="btn-subtle">Close</button>
+          <button type="submit" id="ingestSubmitBtn" class="btn-primary">Extract Items</button>
+        </div>
+      </form>
     </div>
   </div>
 </body>

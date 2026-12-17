@@ -6,7 +6,7 @@ import json
 import time
 from typing import Any, Iterator
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from assistant.agent import AssistantAgent
 from assistant.config import PROJECT_ROOT, Settings
 from assistant.database import Database
+from assistant.ingest import extract_chat_text_from_bytes, ingest_whatsapp_chat
 from assistant.llm import LLMClient, LLMError
 from assistant.tools import normalize_datetime
 
@@ -123,6 +124,7 @@ def create_app(
             "notes": db.search_notes(),
             "audit": db.list_audit_log(limit=40),
             "traces": db.list_traces(session_id=session_id, limit=20),
+            "ingest_batches": db.list_ingest_batches(limit=10),
             "history": db.get_chat_history(session_id=session_id),
         }
 
@@ -222,6 +224,54 @@ def create_app(
     @application.get("/api/audit")
     def list_audit() -> dict[str, Any]:
         return {"actions": db.list_audit_log()}
+
+    @application.get("/api/ingest/batches")
+    def list_ingest_batches() -> dict[str, Any]:
+        return {"batches": db.list_ingest_batches()}
+
+    @application.post("/api/ingest/whatsapp")
+    async def ingest_whatsapp(
+        file: UploadFile | None = File(default=None),
+        text: str = Form(default=""),
+        source_name: str = Form(default=""),
+        routing_mode: str = Form(default="auto"),
+        ignore_history: bool = Form(default=False),
+        session_id: str = Form(default="default"),
+    ) -> dict[str, Any]:
+        max_bytes = 10 * 1024 * 1024
+        if file is not None:
+            raw = await file.read()
+            if len(raw) > max_bytes:
+                raise HTTPException(status_code=400, detail="Uploaded file exceeds 10 MB limit.")
+            try:
+                resolved_name, raw_text = extract_chat_text_from_bytes(
+                    file.filename or "WhatsApp Chat", raw
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            label = source_name.strip() or resolved_name
+        else:
+            raw_text = text.strip()
+            if not raw_text:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Upload a WhatsApp .zip/.txt export or paste chat messages.",
+                )
+            label = source_name.strip() or "Pasted WhatsApp Chat"
+
+        try:
+            return ingest_whatsapp_chat(
+                agent,
+                raw_text,
+                source_name=label,
+                routing_mode=routing_mode,
+                ignore_history=ignore_history,
+                session_id=session_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LLMError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @application.get("/api/traces")
     def list_traces(session_id: str = "default") -> dict[str, Any]:

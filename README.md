@@ -12,6 +12,10 @@
    - Every create, update, complete, and delete operation logs before/after snapshots in SQLite for **1-click Undo** directly from Copilot execution chips or the **Activity Log** view.
    - Destructive tools (`delete_note`, `delete_reminder`, `delete_task`) pause at a **Human-in-the-Loop confirmation card** before mutating data.
 
+3. **Incremental WhatsApp Chat Ingestion (`assistant/ingest.py`)**
+   - Drop or upload exported WhatsApp **`.zip`** archives, **`.txt`** transcripts, or pasted messages (`POST /api/ingest/whatsapp` or **Import** button / drop directly onto Copilot).
+   - **2-Layer Deduplication:** Stores normalized **SHA-256** message fingerprints in SQLite (`ingested_messages`) plus active-entity matching so re-exporting an updated WhatsApp folder later skips all previously processed messages and extracts **only new messages**.
+
 ## Quick Start
 
 ### 1-Click Windows Launcher

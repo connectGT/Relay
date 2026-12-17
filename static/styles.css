@@ -246,26 +246,27 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 15px 22px;
+  gap: 8px;
+  padding: 14px 18px;
   border-bottom: 1px solid var(--border);
   background: var(--canvas);
+  flex-wrap: wrap;
 }
 
 .header-left {
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  gap: 8px;
 }
 
 .view-title {
-  font-size: 20px;
+  font-size: 19px;
   font-weight: 700;
   letter-spacing: -0.02em;
 }
 
 .view-subtitle {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
 }
@@ -273,17 +274,18 @@ body {
 .header-controls {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
+  flex-wrap: wrap;
 }
 
 .search-input {
-  width: 138px;
-  padding: 7px 10px;
+  width: 112px;
+  padding: 6px 9px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--ink);
-  font-size: 13px;
+  font-size: 12.5px;
   font-family: inherit;
   outline: none;
 }
@@ -304,11 +306,11 @@ body {
 }
 
 .btn-primary {
-  padding: 7px 13px;
+  padding: 6px 11px;
   background: var(--ink);
   color: var(--canvas);
   border: 1px solid var(--ink);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
 }
 
@@ -322,11 +324,11 @@ body {
 }
 
 .btn-subtle {
-  padding: 7px 11px;
+  padding: 6px 9px;
   background: var(--surface);
   color: var(--ink-soft);
   border: 1px solid var(--border);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
 }
 
@@ -1095,6 +1097,114 @@ body {
   text-align: center;
   color: var(--muted);
   font-size: 13px;
+}
+
+/* Drop-to-Ingest WhatsApp Modal & Copilot Drop Highlight */
+.ingest-modal {
+  max-width: 500px;
+}
+
+.drop-zone {
+  border: 1.5px dashed var(--border-strong);
+  border-radius: 10px;
+  padding: 18px 14px;
+  text-align: center;
+  background: var(--canvas);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.drop-zone:hover,
+.drop-zone.drag-over,
+.copilot.drag-over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.drop-zone-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+  color: var(--ink-soft);
+}
+
+.drop-zone-text span {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.file-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-soft);
+  cursor: pointer;
+  user-select: none;
+}
+
+.ingest-feedback {
+  padding: 9px 11px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.ingest-feedback.ok {
+  border-color: var(--success);
+  background: var(--success-soft);
+  color: var(--ink);
+}
+
+.ingest-feedback.err {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.ingest-recent {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 110px;
+  overflow-y: auto;
+}
+
+.ingest-recent-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--surface-subtle);
+}
+
+@media (max-width: 1360px) {
+  .sidebar {
+    width: 204px;
+  }
+  .copilot {
+    width: 336px;
+  }
 }
 
 @media (max-width: 980px) {

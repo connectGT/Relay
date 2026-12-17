@@ -147,6 +147,28 @@ class Database:
                     steps TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS ingested_messages (
+                    fingerprint TEXT PRIMARY KEY,
+                    source_name TEXT NOT NULL DEFAULT '',
+                    sender TEXT NOT NULL DEFAULT '',
+                    sent_at TEXT NOT NULL DEFAULT '',
+                    excerpt TEXT NOT NULL DEFAULT '',
+                    batch_id INTEGER,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS ingest_batches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_name TEXT NOT NULL,
+                    total_messages INTEGER NOT NULL DEFAULT 0,
+                    new_messages INTEGER NOT NULL DEFAULT 0,
+                    skipped_messages INTEGER NOT NULL DEFAULT 0,
+                    items_created INTEGER NOT NULL DEFAULT 0,
+                    route TEXT NOT NULL DEFAULT 'local',
+                    provider TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -884,6 +906,144 @@ class Database:
                 "notes": len(notes),
             },
         }
+
+    # ------------------------------------------------------------------
+    # Incremental Chat Ingestion & Deduplication
+    # ------------------------------------------------------------------
+    def filter_new_fingerprints(self, fingerprints: list[str]) -> set[str]:
+        """Return subset of fingerprints that have not yet been ingested."""
+        if not fingerprints:
+            return set()
+        seen: set[str] = set()
+        unique_fps = list(dict.fromkeys(fingerprints))
+        with self._connect() as conn:
+            for idx in range(0, len(unique_fps), 400):
+                chunk = unique_fps[idx : idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT fingerprint FROM ingested_messages WHERE fingerprint IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    seen.add(row["fingerprint"])
+        return {fp for fp in unique_fps if fp not in seen}
+
+    def record_ingest_batch(
+        self,
+        *,
+        source_name: str,
+        total_messages: int,
+        new_messages: int,
+        skipped_messages: int,
+        items_created: int,
+        route: str,
+        provider: str,
+        messages_to_mark: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        """Persist ingest summary and mark processed message fingerprints."""
+        ts = now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO ingest_batches
+                (source_name, total_messages, new_messages, skipped_messages, items_created, route, provider, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    source_name,
+                    int(total_messages),
+                    int(new_messages),
+                    int(skipped_messages),
+                    int(items_created),
+                    route,
+                    provider,
+                    ts,
+                ),
+            )
+            batch_id = int(cur.lastrowid or 0)
+            if messages_to_mark:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO ingested_messages
+                    (fingerprint, source_name, sender, sent_at, excerpt, batch_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            m["fingerprint"],
+                            source_name,
+                            m.get("sender", ""),
+                            m.get("sent_at", ""),
+                            m.get("excerpt", "")[:160],
+                            batch_id,
+                            ts,
+                        )
+                        for m in messages_to_mark
+                    ],
+                )
+        return {
+            "id": batch_id,
+            "source_name": source_name,
+            "total_messages": total_messages,
+            "new_messages": new_messages,
+            "skipped_messages": skipped_messages,
+            "items_created": items_created,
+            "route": route,
+            "provider": provider,
+            "created_at": ts,
+        }
+
+    def list_ingest_batches(self, limit: int = 20) -> list[dict[str, Any]]:
+        """List recent WhatsApp/chat import runs with duplicate skip statistics."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM ingest_batches ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_duplicate_entity(self, tool_name: str, arguments: dict[str, Any]) -> bool:
+        """Entity-level safety net preventing duplicate active tasks/reminders/notes."""
+        if tool_name == "create_task":
+            target = _normalize_entity_text(str(arguments.get("title", "")))
+            if not target:
+                return True
+            with self._connect() as conn:
+                rows = conn.execute("SELECT title FROM tasks WHERE status = 'todo'").fetchall()
+            return any(_normalize_entity_text(r["title"]) == target for r in rows)
+
+        if tool_name == "create_reminder":
+            target_msg = _normalize_entity_text(str(arguments.get("message", "")))
+            target_at = str(arguments.get("remind_at", ""))[:16]
+            if not target_msg:
+                return True
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT message, remind_at FROM reminders WHERE is_done = 0"
+                ).fetchall()
+            return any(
+                _normalize_entity_text(r["message"]) == target_msg
+                and (not target_at or r["remind_at"][:16] == target_at)
+                for r in rows
+            )
+
+        if tool_name == "save_note":
+            target_title = _normalize_entity_text(str(arguments.get("title", "")))
+            target_content = _normalize_entity_text(str(arguments.get("content", "")))
+            if not target_title or not target_content:
+                return True
+            with self._connect() as conn:
+                rows = conn.execute("SELECT title, content FROM notes").fetchall()
+            return any(
+                _normalize_entity_text(r["title"]) == target_title
+                and _normalize_entity_text(r["content"]) == target_content
+                for r in rows
+            )
+
+        return False
+
+
+def _normalize_entity_text(text: str) -> str:
+    return re.sub(r"\W+", " ", (text or "").lower()).strip()
 
 
 def _normalize_tags(tags: list[str] | str | None) -> list[str]:

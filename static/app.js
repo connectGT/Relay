@@ -48,6 +48,20 @@ const cmdBackdrop = document.getElementById("cmdBackdrop");
 const cmdModal = document.getElementById("cmdModal");
 const cmdInput = document.getElementById("cmdInput");
 const cmdResults = document.getElementById("cmdResults");
+const ingestBackdrop = document.getElementById("ingestBackdrop");
+const ingestModal = document.getElementById("ingestModal");
+const ingestForm = document.getElementById("ingestForm");
+const ingestDropZone = document.getElementById("ingestDropZone");
+const ingestFileInput = document.getElementById("ingestFileInput");
+const ingestDropPrompt = document.getElementById("ingestDropPrompt");
+const ingestFilePill = document.getElementById("ingestFilePill");
+const ingestFileName = document.getElementById("ingestFileName");
+const ingestTextInput = document.getElementById("ingestTextInput");
+const ingestDedupCheck = document.getElementById("ingestDedupCheck");
+const ingestFeedback = document.getElementById("ingestFeedback");
+const ingestRecentList = document.getElementById("ingestRecentList");
+const ingestSubmitBtn = document.getElementById("ingestSubmitBtn");
+let selectedIngestFile = null;
 
 const Motion = {
   get ok() {
@@ -805,6 +819,7 @@ function buildCmdItems(query) {
     { label: "Go to Reminders", meta: "View", run: () => switchView("reminders") },
     { label: "Go to Notes", meta: "View", run: () => switchView("notes") },
     { label: "Go to Activity Log", meta: "View", run: () => switchView("activity") },
+    { label: "Import WhatsApp Chat (.zip / .txt)", meta: "Action", run: () => openIngestModal() },
     { label: "Toggle Trace Drawer", meta: "Action", run: () => traceToggleBtn.click() },
     ...state.data.tasks.map((t) => ({ label: t.title, meta: `Task · ${t.priority}`, run: () => openEditModal("task", t.id) })),
     ...state.data.reminders.map((r) => ({ label: r.message, meta: `Reminder · ${formatRelativeDate(r.remind_at)}`, run: () => openEditModal("reminder", r.id) })),
@@ -920,6 +935,146 @@ copilotForm.addEventListener("submit", async (e) => {
   }
 });
 
+function setIngestFile(file) {
+  selectedIngestFile = file || null;
+  if (file) {
+    const kb = Math.max(1, Math.round(file.size / 1024));
+    ingestFileName.textContent = `${file.name} (${kb} KB)`;
+    ingestDropPrompt.classList.add("hidden");
+    ingestFilePill.classList.remove("hidden");
+  } else {
+    ingestFileInput.value = "";
+    ingestDropPrompt.classList.remove("hidden");
+    ingestFilePill.classList.add("hidden");
+  }
+}
+
+function renderRecentIngestBatches() {
+  const batches = state.data.ingest_batches || [];
+  ingestRecentList.innerHTML = batches
+    .slice(0, 3)
+    .map(
+      (b) => `
+      <div class="ingest-recent-item">
+        <span>${escapeHtml(b.source_name)}</span>
+        <span>${b.new_messages} new · ${b.skipped_messages} skipped · ${b.items_created} created</span>
+      </div>`
+    )
+    .join("");
+}
+
+function openIngestModal() {
+  setIngestFile(null);
+  ingestTextInput.value = "";
+  ingestFeedback.classList.add("hidden");
+  ingestFeedback.classList.remove("ok", "err");
+  renderRecentIngestBatches();
+  Motion.openOverlay(ingestBackdrop, ingestModal);
+}
+
+async function runWhatsAppIngest({ file = null, text = "", ignoreHistory = false }) {
+  const formData = new FormData();
+  if (file) formData.append("file", file);
+  if (text) formData.append("text", text);
+  formData.append("routing_mode", state.routingMode);
+  formData.append("ignore_history", String(ignoreHistory));
+
+  const resp = await fetch("/api/ingest/whatsapp", { method: "POST", body: formData });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || `Import failed (${resp.status})`);
+
+  await syncState({ renderChat: true });
+  renderRecentIngestBatches();
+  return data;
+}
+
+document.getElementById("importChatBtn").onclick = openIngestModal;
+document.getElementById("closeIngestBtn").onclick = () => Motion.closeOverlay(ingestBackdrop, ingestModal);
+document.getElementById("cancelIngestBtn").onclick = () => Motion.closeOverlay(ingestBackdrop, ingestModal);
+ingestBackdrop.onclick = (e) => {
+  if (e.target === ingestBackdrop) Motion.closeOverlay(ingestBackdrop, ingestModal);
+};
+document.getElementById("clearIngestFileBtn").onclick = (e) => {
+  e.stopPropagation();
+  setIngestFile(null);
+};
+
+ingestDropZone.onclick = () => ingestFileInput.click();
+ingestDropZone.onkeydown = (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    ingestFileInput.click();
+  }
+};
+ingestFileInput.onchange = () => {
+  if (ingestFileInput.files?.[0]) setIngestFile(ingestFileInput.files[0]);
+};
+
+ingestDropZone.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  ingestDropZone.classList.add("drag-over");
+});
+ingestDropZone.addEventListener("dragleave", () => ingestDropZone.classList.remove("drag-over"));
+ingestDropZone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  ingestDropZone.classList.remove("drag-over");
+  const dropped = e.dataTransfer?.files?.[0];
+  if (dropped) setIngestFile(dropped);
+});
+
+ingestForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const text = ingestTextInput.value.trim();
+  if (!selectedIngestFile && !text) {
+    ingestFeedback.textContent = "Drop a .zip / .txt WhatsApp export or paste chat text first.";
+    ingestFeedback.className = "ingest-feedback err";
+    return;
+  }
+
+  ingestSubmitBtn.disabled = true;
+  ingestSubmitBtn.textContent = "Extracting...";
+  ingestFeedback.className = "ingest-feedback";
+  ingestFeedback.textContent = "Checking message fingerprints and extracting items...";
+
+  try {
+    const res = await runWhatsAppIngest({
+      file: selectedIngestFile,
+      text,
+      ignoreHistory: !ingestDedupCheck.checked,
+    });
+    ingestFeedback.textContent = res.reply;
+    ingestFeedback.className = "ingest-feedback ok";
+    setIngestFile(null);
+    ingestTextInput.value = "";
+  } catch (err) {
+    ingestFeedback.textContent = err.message || "Import failed.";
+    ingestFeedback.className = "ingest-feedback err";
+  } finally {
+    ingestSubmitBtn.disabled = false;
+    ingestSubmitBtn.textContent = "Extract Items";
+  }
+});
+
+// Direct drag-and-drop onto Copilot pane for .zip/.txt WhatsApp exports
+copilotPane.addEventListener("dragover", (e) => {
+  if (e.dataTransfer?.types?.includes("Files")) {
+    e.preventDefault();
+    copilotPane.classList.add("drag-over");
+  }
+});
+copilotPane.addEventListener("dragleave", () => copilotPane.classList.remove("drag-over"));
+copilotPane.addEventListener("drop", async (e) => {
+  const dropped = e.dataTransfer?.files?.[0];
+  if (!dropped) return;
+  e.preventDefault();
+  copilotPane.classList.remove("drag-over");
+  try {
+    await runWhatsAppIngest({ file: dropped, ignoreHistory: false });
+  } catch (err) {
+    appendCopilotMessage("assistant", `Import failed: ${err.message}`, [], { route: "local", bytes_sent: 0 });
+  }
+});
+
 document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
@@ -927,6 +1082,7 @@ document.addEventListener("keydown", (e) => {
     else Motion.closeOverlay(cmdBackdrop, cmdModal);
   } else if (e.key === "Escape") {
     if (!cmdBackdrop.classList.contains("hidden")) Motion.closeOverlay(cmdBackdrop, cmdModal);
+    else if (!ingestBackdrop.classList.contains("hidden")) Motion.closeOverlay(ingestBackdrop, ingestModal);
     else if (!itemModalBackdrop.classList.contains("hidden")) Motion.closeOverlay(itemModalBackdrop, itemModal);
     else if (state.traceOpen) traceToggleBtn.click();
   }
