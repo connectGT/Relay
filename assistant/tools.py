@@ -284,6 +284,18 @@ class ToolRegistry:
 
     def _search_notes(self, query: str = "") -> dict[str, Any]:
         notes = self.db.search_notes(query=query)
+        if not notes and query.strip():
+            from assistant.memory import sync_and_search
+
+            sem_hits = sync_and_search(self.db, query, top_k=5, entity_types=("note",))
+            seen: set[int] = set()
+            for hit in sem_hits:
+                nid = int(hit["id"])
+                if nid not in seen:
+                    note = self.db.get_note(nid)
+                    if note:
+                        notes.append(note)
+                        seen.add(nid)
         return {"status": "ok", "count": len(notes), "notes": notes}
 
     def _delete_note(self, note_id: int) -> dict[str, Any]:

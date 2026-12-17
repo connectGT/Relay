@@ -70,6 +70,20 @@ class ScrubResult:
     scrubbed_text: str
     restore_map: dict[str, str] = field(default_factory=dict)
     pii_types: list[str] = field(default_factory=list)
+    redactions: list[dict[str, str]] = field(default_factory=list)
+
+
+def _mask_sample(pii_kind: str, raw: str) -> str:
+    if pii_kind == "email" and "@" in raw:
+        local, domain = raw.split("@", 1)
+        head = local[:2] if len(local) >= 2 else local[:1]
+        return f"{head}***@{domain}"
+    if pii_kind == "phone":
+        digits = "".join(c for c in raw if c.isdigit())
+        return f"***-***-{digits[-4:]}" if len(digits) >= 4 else "***"
+    if len(raw) <= 6:
+        return "***"
+    return f"{raw[:3]}...{raw[-2:]}"
 
 
 @dataclass(slots=True)
@@ -88,6 +102,7 @@ def scrub_pii(text: str) -> ScrubResult:
     scrubbed = text
     restore_map: dict[str, str] = {}
     pii_types: list[str] = []
+    redactions: list[dict[str, str]] = []
     counters: dict[str, int] = {}
 
     for pii_kind, pattern, token_prefix in _PII_PATTERNS:
@@ -96,13 +111,25 @@ def scrub_pii(text: str) -> ScrubResult:
             counters[prefix] = counters.get(prefix, 0) + 1
             placeholder = f"[{prefix}_{counters[prefix]}]"
             restore_map[placeholder] = raw_val
+            redactions.append(
+                {
+                    "type": kind,
+                    "placeholder": placeholder,
+                    "masked": _mask_sample(kind, raw_val),
+                }
+            )
             if kind not in pii_types:
                 pii_types.append(kind)
             return placeholder
 
         scrubbed = pattern.sub(_replace, scrubbed)
 
-    return ScrubResult(scrubbed_text=scrubbed, restore_map=restore_map, pii_types=pii_types)
+    return ScrubResult(
+        scrubbed_text=scrubbed,
+        restore_map=restore_map,
+        pii_types=pii_types,
+        redactions=redactions,
+    )
 
 
 def restore_pii(value: object, restore_map: dict[str, str]) -> object:
@@ -215,3 +242,22 @@ def classify_and_route(
         pii_types=[],
         pii_count=0,
     )
+
+
+def build_privacy_xray(
+    prompt: str,
+    routing_mode: str = "auto",
+    cloud_available: bool = False,
+) -> dict[str, object]:
+    """Produce a safe visual inspection diff showing local vs cloud-scrubbed payload."""
+    scrub = scrub_pii(prompt)
+    decision = classify_and_route(prompt, routing_mode=routing_mode, cloud_available=cloud_available)
+    return {
+        "route": decision.route,
+        "reason": decision.reason,
+        "complexity": decision.complexity,
+        "pii_count": decision.pii_count,
+        "pii_types": decision.pii_types,
+        "scrubbed_preview": scrub.scrubbed_text[:500],
+        "redactions": scrub.redactions,
+    }

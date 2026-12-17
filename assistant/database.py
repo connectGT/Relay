@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -169,6 +169,15 @@ class Database:
                     provider TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS semantic_vectors (
+                    entity_type TEXT NOT NULL,
+                    entity_id INTEGER NOT NULL,
+                    text_hash TEXT NOT NULL,
+                    vector BLOB NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (entity_type, entity_id)
+                );
                 """
             )
 
@@ -179,6 +188,15 @@ class Database:
             if "meta" not in chat_cols:
                 conn.execute(
                     "ALTER TABLE chat_messages ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'"
+                )
+
+            trace_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(trace_events)").fetchall()
+            }
+            if "xray" not in trace_cols:
+                conn.execute(
+                    "ALTER TABLE trace_events ADD COLUMN xray TEXT NOT NULL DEFAULT '{}'"
                 )
 
             # Backfill FTS5 if notes already exist
@@ -371,6 +389,7 @@ class Database:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
             conn.execute("DELETE FROM notes_fts WHERE note_id = ?", (note_id,))
+            conn.execute("DELETE FROM semantic_vectors WHERE entity_type = 'note' AND entity_id = ?", (note_id,))
             if cur.rowcount > 0:
                 action_id = self._record_action(
                     conn,
@@ -474,12 +493,40 @@ class Database:
             )
         return done, action_id
 
+    def snooze_reminder(self, reminder_id: int, minutes: int = 10) -> tuple[dict[str, Any], int] | None:
+        existing = self.get_reminder(reminder_id)
+        if not existing:
+            return None
+        now_dt = datetime.now().replace(microsecond=0)
+        try:
+            base_dt = datetime.fromisoformat(existing["remind_at"])
+        except ValueError:
+            base_dt = now_dt
+        target_dt = (max(now_dt, base_dt) + timedelta(minutes=max(1, int(minutes)))).replace(microsecond=0)
+        new_at = target_dt.isoformat()
+        with self._connect() as conn:
+            conn.execute("UPDATE reminders SET remind_at = ?, is_done = 0 WHERE id = ?", (new_at, reminder_id))
+            row = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+            assert row is not None
+            updated = self._reminder_dict(row)
+            action_id = self._record_action(
+                conn,
+                "reminder",
+                reminder_id,
+                "snooze",
+                f"Snoozed reminder '{updated['message']}' by {minutes}m",
+                before_state=existing,
+                after_state=updated,
+            )
+        return updated, action_id
+
     def delete_reminder(self, reminder_id: int) -> tuple[bool, int]:
         existing = self.get_reminder(reminder_id)
         if not existing:
             return False, 0
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+            conn.execute("DELETE FROM semantic_vectors WHERE entity_type = 'reminder' AND entity_id = ?", (reminder_id,))
             if cur.rowcount > 0:
                 action_id = self._record_action(
                     conn,
@@ -596,6 +643,7 @@ class Database:
             return False, 0
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            conn.execute("DELETE FROM semantic_vectors WHERE entity_type = 'task' AND entity_id = ?", (task_id,))
             if cur.rowcount > 0:
                 action_id = self._record_action(
                     conn,
@@ -788,8 +836,8 @@ class Database:
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO trace_events (session_id, route, provider, model, reason, pii_count, pii_types, bytes_sent, latency_ms, steps, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO trace_events (session_id, route, provider, model, reason, pii_count, pii_types, bytes_sent, latency_ms, steps, xray, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -802,6 +850,7 @@ class Database:
                     int(trace.get("bytes_sent", 0)),
                     float(trace.get("latency_ms", 0.0)),
                     json.dumps(trace.get("steps", [])),
+                    json.dumps(trace.get("xray", {})),
                     ts,
                 ),
             )
@@ -826,6 +875,7 @@ class Database:
                 "bytes_sent": r["bytes_sent"],
                 "latency_ms": r["latency_ms"],
                 "steps": json.loads(r["steps"] or "[]"),
+                "xray": json.loads(r["xray"] or "{}") if "xray" in r.keys() else {},
                 "created_at": r["created_at"],
             }
             for r in rows
@@ -1040,6 +1090,29 @@ class Database:
             )
 
         return False
+
+    def get_vector_rows(self, entity_type: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT entity_type, entity_id, text_hash, vector FROM semantic_vectors"
+        params: tuple[Any, ...] = ()
+        if entity_type:
+            sql += " WHERE entity_type = ?"
+            params = (entity_type,)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_vector(self, entity_type: str, entity_id: int, text_hash: str, vector_blob: bytes) -> None:
+        ts = now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO semantic_vectors (entity_type, entity_id, text_hash, vector, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(entity_type, entity_id)
+                DO UPDATE SET text_hash = excluded.text_hash, vector = excluded.vector, updated_at = excluded.updated_at
+                """,
+                (entity_type, int(entity_id), text_hash, vector_blob, ts),
+            )
 
 
 def _normalize_entity_text(text: str) -> str:

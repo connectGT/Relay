@@ -5,15 +5,17 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+import shutil
 import time
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from assistant.agent import AssistantAgent, ToolEvent
 from assistant.llm import LLMError, LocalRuleClient, ToolCall
-from assistant.router import classify_and_route, restore_pii
+from assistant.router import build_privacy_xray, classify_and_route, restore_pii
 from assistant.tools import ToolRegistry, normalize_datetime
 
 
@@ -82,14 +84,91 @@ def _decode_bytes(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
+
+
+def _resolve_tesseract_cmd() -> str | None:
+    cmd = shutil.which("tesseract")
+    if cmd:
+        return cmd
+    default_win = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+    if default_win.exists():
+        return str(default_win)
+    return None
+
+
+def _ocr_image_bytes(raw_bytes: bytes) -> str:
+    """Extract text from an image screenshot locally using Pillow + Tesseract OCR."""
+    try:
+        import pytesseract
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise ValueError("Image OCR requires pillow and pytesseract.") from exc
+
+    tess_cmd = _resolve_tesseract_cmd()
+    if not tess_cmd:
+        raise ValueError("Tesseract OCR binary was not found on this machine.")
+    pytesseract.pytesseract.tesseract_cmd = tess_cmd
+
+    img = Image.open(io.BytesIO(raw_bytes))
+    img = ImageOps.exif_transpose(img).convert("L")
+    if img.width < 1000:
+        scale = 2
+        img = img.resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
+    img = ImageOps.autocontrast(img)
+    img = ImageOps.expand(img, border=24, fill=255)
+    return pytesseract.image_to_string(img).strip()
+
+
+def _extract_pdf_text(raw_bytes: bytes) -> str:
+    """Extract text from PDF documents (with local OCR fallback for scanned pages)."""
+    try:
+        import fitz
+    except ImportError as exc:
+        raise ValueError("PDF ingestion requires PyMuPDF.") from exc
+
+    doc = fitz.open(stream=raw_bytes, filetype="pdf")
+    try:
+        pages_text = [page.get_text("text").strip() for page in doc]
+        combined = "\n\n".join(t for t in pages_text if t).strip()
+        if combined:
+            return combined
+        # Scanned/image-only PDF fallback
+        ocr_chunks: list[str] = []
+        for page in list(doc)[:5]:
+            pix = page.get_pixmap(dpi=200)
+            txt = _ocr_image_bytes(pix.tobytes("png"))
+            if txt:
+                ocr_chunks.append(txt)
+        return "\n\n".join(ocr_chunks).strip()
+    finally:
+        doc.close()
+
+
 def extract_chat_text_from_bytes(filename: str, raw_bytes: bytes) -> tuple[str, str]:
-    """Read chat transcript from an exported WhatsApp .zip archive or .txt upload."""
-    name = (filename or "WhatsApp Chat").strip()
-    is_zip = name.lower().endswith(".zip") or raw_bytes[:4] == b"PK\x03\x04"
+    """Read chat/document text from WhatsApp .zip, .txt, .pdf, or screenshot image."""
+    name = (filename or "Uploaded File").strip()
+    lower_name = name.lower()
+
+    is_pdf = lower_name.endswith(".pdf") or raw_bytes[:4] == b"%PDF"
+    if is_pdf:
+        text = _extract_pdf_text(raw_bytes)
+        if not text:
+            raise ValueError("No readable text found inside the uploaded PDF.")
+        return name, text
+
+    is_image = lower_name.endswith(_IMAGE_EXTS) or raw_bytes[:4] == b"\x89PNG" or raw_bytes[:3] == b"\xff\xd8\xff"
+    if is_image:
+        text = _ocr_image_bytes(raw_bytes)
+        if not text:
+            raise ValueError("No readable text could be OCR-extracted from this image.")
+        return name, text
+
+    is_zip = lower_name.endswith(".zip") or raw_bytes[:4] == b"PK\x03\x04"
     if not is_zip:
         text = _decode_bytes(raw_bytes).strip()
         if not text:
-            raise ValueError("Uploaded chat file is empty.")
+            raise ValueError("Uploaded file is empty.")
         return name, text
 
     try:
@@ -703,6 +782,7 @@ def ingest_whatsapp_chat(
         "pii_types": decision.pii_types,
         "bytes_sent": total_bytes_sent if effective_route == "cloud" else 0,
         "latency_ms": total_ms,
+        "xray": build_privacy_xray(transcript, routing_mode=mode, cloud_available=agent.cloud_client is not None),
     }
     agent.db.record_trace({**meta, "steps": trace_steps}, session_id=session_id)
 

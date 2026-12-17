@@ -12,9 +12,15 @@
    - Every create, update, complete, and delete operation logs before/after snapshots in SQLite for **1-click Undo** directly from Copilot execution chips or the **Activity Log** view.
    - Destructive tools (`delete_note`, `delete_reminder`, `delete_task`) pause at a **Human-in-the-Loop confirmation card** before mutating data.
 
-3. **Incremental WhatsApp Chat Ingestion (`assistant/ingest.py`)**
-   - Drop or upload exported WhatsApp **`.zip`** archives, **`.txt`** transcripts, or pasted messages (`POST /api/ingest/whatsapp` or **Import** button / drop directly onto Copilot).
+3. **Incremental Multi-Format Drop-to-Ingest (`assistant/ingest.py`)**
+   - Drop or upload exported WhatsApp **`.zip` / `.txt`**, **`.pdf`** documents, **`.png`/`.jpg` screenshot OCR**, or pasted chats (`POST /api/ingest/whatsapp` or **Import** button / drop directly onto Copilot).
    - **2-Layer Deduplication:** Stores normalized **SHA-256** message fingerprints in SQLite (`ingested_messages`) plus active-entity matching so re-exporting an updated WhatsApp folder later skips all previously processed messages and extracts **only new messages**.
+
+4. **Semantic Memory, Privacy X-Ray, Planner & Calendar Sync (`assistant/memory.py`)**
+   - Stores deterministic 256-dim `numpy` vectors in SQLite (`semantic_vectors`), attaches clickable **`📎 Related Note`** backlinks directly onto open Tasks, and powers semantic search inside `⌘K`.
+   - **Privacy X-Ray Simulator (`POST /api/privacy/xray`):** Inspect exact local vs. cloud-scrubbed payload diffs right inside the Trace drawer.
+   - **Focus Timer, Day Planner & Collision Guard (`GET /api/brief`):** Time-blocked daily triage + 25m task focus timer + live reminder alert toasts with **10m snooze** (`POST /api/reminders/{id}/snooze`).
+   - **Google Calendar & `.ics` Export (`GET /api/export/calendar.ics`):** Download iCalendar `.ics` schedules or open 1-click Google Calendar event links.
 
 ## Quick Start
 

@@ -17,7 +17,7 @@ from assistant.llm import (
     build_cloud_client,
     build_local_client,
 )
-from assistant.router import RouteDecision, classify_and_route, restore_pii
+from assistant.router import RouteDecision, build_privacy_xray, classify_and_route, restore_pii
 from assistant.tools import ToolRegistry
 
 
@@ -246,6 +246,11 @@ class AssistantAgent:
             yield {"type": "token", "delta": chunk}
 
         total_ms = round((time.perf_counter() - turn_start) * 1000, 1)
+        xray = build_privacy_xray(
+            cleaned,
+            routing_mode=mode,
+            cloud_available=self.cloud_client is not None,
+        )
         meta = {
             "route": effective_route,
             "provider": active_client.provider_name,
@@ -256,6 +261,7 @@ class AssistantAgent:
             "bytes_sent": total_bytes_sent if effective_route == "cloud" else 0,
             "latency_ms": total_ms,
             "pending_approval": pending_approval,
+            "xray": xray,
         }
 
         trace_record = self.db.record_trace(

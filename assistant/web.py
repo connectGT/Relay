@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timedelta
 from typing import Any, Iterator
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -16,6 +17,8 @@ from assistant.config import PROJECT_ROOT, Settings
 from assistant.database import Database
 from assistant.ingest import extract_chat_text_from_bytes, ingest_whatsapp_chat
 from assistant.llm import LLMClient, LLMError
+from assistant.memory import attach_related_notes, build_daily_brief, semantic_search
+from assistant.router import build_privacy_xray
 from assistant.tools import normalize_datetime
 
 
@@ -61,6 +64,30 @@ class TaskUpdateRequest(BaseModel):
     priority: str | None = None
     status: str | None = None
     due_at: str | None = None
+
+
+class SnoozeRequest(BaseModel):
+    minutes: int = Field(default=10, ge=1, le=1440)
+
+
+class XRayRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    routing_mode: str = Field(default="auto")
+
+
+def _ics_escape(val: str) -> str:
+    return (
+        val.replace("\\", "\\\\")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+    )
+
+
+def _to_ics_dt(iso_str: str) -> str:
+    dt = datetime.fromisoformat(iso_str)
+    return dt.strftime("%Y%m%dT%H%M%S")
 
 
 def create_app(
@@ -116,17 +143,102 @@ def create_app(
 
     @application.get("/api/state")
     def get_state(session_id: str = "default") -> dict[str, Any]:
+        raw_notes = db.search_notes()
+        raw_tasks = db.list_tasks()
+        tasks_linked = attach_related_notes(db, raw_tasks, raw_notes)
         return {
             "health": health(),
             "today": db.get_today_overview(),
-            "tasks": db.list_tasks(),
+            "tasks": tasks_linked,
             "reminders": db.list_reminders(include_done=True),
-            "notes": db.search_notes(),
+            "notes": raw_notes,
             "audit": db.list_audit_log(limit=40),
             "traces": db.list_traces(session_id=session_id, limit=20),
             "ingest_batches": db.list_ingest_batches(limit=10),
+            "brief": build_daily_brief(db),
             "history": db.get_chat_history(session_id=session_id),
         }
+
+    @application.get("/api/semantic/search")
+    def api_semantic_search(q: str = "", limit: int = 8) -> dict[str, Any]:
+        return {"query": q, "results": semantic_search(db, q, top_k=max(1, min(limit, 20)))}
+
+    @application.post("/api/privacy/xray")
+    def api_privacy_xray(payload: XRayRequest) -> dict[str, Any]:
+        return build_privacy_xray(
+            payload.prompt,
+            routing_mode=payload.routing_mode,
+            cloud_available=agent.cloud_client is not None,
+        )
+
+    @application.get("/api/brief")
+    def api_daily_brief() -> dict[str, Any]:
+        return build_daily_brief(db)
+
+    @application.get("/api/export/calendar.ics", include_in_schema=False)
+    def export_calendar_ics() -> Response:
+        lines = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//Relay//Personal Workspace//EN",
+            "CALSCALE:GREGORIAN",
+            "X-WR-CALNAME:Relay Schedule",
+        ]
+        stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+
+        for rem in db.list_reminders(include_done=False):
+            try:
+                start_dt = datetime.fromisoformat(rem["remind_at"])
+            except ValueError:
+                continue
+            end_dt = start_dt + timedelta(minutes=15)
+            lines.extend(
+                [
+                    "BEGIN:VEVENT",
+                    f"UID:relay-reminder-{rem['id']}@relay.local",
+                    f"DTSTAMP:{stamp}",
+                    f"DTSTART:{start_dt.strftime('%Y%m%dT%H%M%S')}",
+                    f"DTEND:{end_dt.strftime('%Y%m%dT%H%M%S')}",
+                    f"SUMMARY:{_ics_escape(rem['message'])}",
+                    "DESCRIPTION:Scheduled via Relay Copilot",
+                    "BEGIN:VALARM",
+                    "TRIGGER:-PT10M",
+                    "ACTION:DISPLAY",
+                    f"DESCRIPTION:{_ics_escape(rem['message'])}",
+                    "END:VALARM",
+                    "END:VEVENT",
+                ]
+            )
+
+        prio_map = {"high": "1", "medium": "5", "low": "9"}
+        for task in db.list_tasks(status="todo"):
+            if not task.get("due_at"):
+                continue
+            try:
+                start_dt = datetime.fromisoformat(task["due_at"])
+            except ValueError:
+                continue
+            end_dt = start_dt + timedelta(minutes=30)
+            lines.extend(
+                [
+                    "BEGIN:VEVENT",
+                    f"UID:relay-task-{task['id']}@relay.local",
+                    f"DTSTAMP:{stamp}",
+                    f"DTSTART:{start_dt.strftime('%Y%m%dT%H%M%S')}",
+                    f"DTEND:{end_dt.strftime('%Y%m%dT%H%M%S')}",
+                    f"SUMMARY:{_ics_escape('[Task] ' + task['title'])}",
+                    f"PRIORITY:{prio_map.get(task['priority'], '5')}",
+                    "END:VEVENT",
+                ]
+            )
+
+        lines.append("END:VCALENDAR")
+        ics_body = "\r\n".join(lines) + "\r\n"
+        return Response(
+            content=ics_body,
+            media_type="text/calendar; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="relay-schedule.ics"'},
+        )
 
     @application.post("/api/chat")
     def chat(payload: ChatRequest) -> dict[str, Any]:
@@ -335,6 +447,15 @@ def create_app(
     @application.post("/api/reminders/{reminder_id}/complete")
     def complete_reminder(reminder_id: int) -> dict[str, Any]:
         res = db.complete_reminder(reminder_id)
+        if not res:
+            raise HTTPException(status_code=404, detail="Reminder not found")
+        rem, action_id = res
+        return {"reminder": rem, "action_id": action_id}
+
+    @application.post("/api/reminders/{reminder_id}/snooze")
+    def snooze_reminder(reminder_id: int, payload: SnoozeRequest | None = None) -> dict[str, Any]:
+        mins = payload.minutes if payload else 10
+        res = db.snooze_reminder(reminder_id, minutes=mins)
         if not res:
             raise HTTPException(status_code=404, detail="Reminder not found")
         rem, action_id = res

@@ -6,8 +6,17 @@ const state = {
   theme: localStorage.getItem("relay_theme") || "light",
   copilotOpen: true,
   traceOpen: false,
+  planOpen: false,
   modalKind: "task",
   editing: null,
+  focus: {
+    taskId: null,
+    title: "",
+    secondsLeft: 25 * 60,
+    running: false,
+    timerHandle: null,
+  },
+  dismissedAlerts: JSON.parse(localStorage.getItem("relay_dismissed_alerts") || "{}"),
   data: {
     health: {},
     today: { overdue_reminders: [], today_reminders: [], upcoming_reminders: [], open_tasks: [], recent_notes: [], counts: {} },
@@ -16,10 +25,13 @@ const state = {
     notes: [],
     audit: [],
     traces: [],
+    ingest_batches: [],
+    brief: { overdue_count: 0, upcoming_count: 0, open_task_count: 0, collisions: [], schedule_blocks: [] },
     history: [],
   },
   cmdItems: [],
   cmdIdx: 0,
+  semanticResults: [],
 };
 
 const workspaceContent = document.getElementById("workspaceContent");
@@ -61,7 +73,17 @@ const ingestDedupCheck = document.getElementById("ingestDedupCheck");
 const ingestFeedback = document.getElementById("ingestFeedback");
 const ingestRecentList = document.getElementById("ingestRecentList");
 const ingestSubmitBtn = document.getElementById("ingestSubmitBtn");
+const focusWidget = document.getElementById("focusWidget");
+const focusTaskTitle = document.getElementById("focusTaskTitle");
+const focusTimeDisplay = document.getElementById("focusTimeDisplay");
+const focusPauseBtn = document.getElementById("focusPauseBtn");
+const alertsPermBtn = document.getElementById("alertsPermBtn");
+const alertToastContainer = document.getElementById("alertToastContainer");
+const xrayForm = document.getElementById("xrayForm");
+const xrayInput = document.getElementById("xrayInput");
+const xrayResult = document.getElementById("xrayResult");
 let selectedIngestFile = null;
+let cmdSemanticTimer = null;
 
 const Motion = {
   get ok() {
@@ -230,6 +252,7 @@ async function syncState({ renderChat = false } = {}) {
   state.data = full;
   updateSidebarCounts();
   renderCurrentView();
+  checkDueReminderAlerts();
   if (state.traceOpen) renderTraces();
   if (renderChat && full.history.length > 0) {
     copilotMessages.innerHTML = "";
@@ -239,9 +262,64 @@ async function syncState({ renderChat = false } = {}) {
   }
 }
 
+function formatGCalDate(isoStr) {
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${dt.getFullYear()}${pad(dt.getMonth() + 1)}${pad(dt.getDate())}T${pad(dt.getHours())}${pad(dt.getMinutes())}${pad(dt.getSeconds())}`;
+}
+
+function buildGoogleCalUrl(title, startIso, durationMin = 15, details = "") {
+  const start = new Date(startIso);
+  if (Number.isNaN(start.getTime())) return "";
+  const end = new Date(start.getTime() + durationMin * 60000);
+  const pad = (n) => String(n).padStart(2, "0");
+  const fmt = (d) =>
+    `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}T${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  const params = new URLSearchParams({
+    action: "TEMPLATE",
+    text: title,
+    dates: `${fmt(start)}/${fmt(end)}`,
+    details: details || "Scheduled in Relay",
+  });
+  return `https://calendar.google.com/calendar/render?${params.toString()}`;
+}
+
+function playSoftChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(660, ctx.currentTime);
+    osc.frequency.setValueAtTime(880, ctx.currentTime + 0.12);
+    gain.gain.setValueAtTime(0.06, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.36);
+  } catch {
+    // Audio playback optional
+  }
+}
+
 function renderTaskRow(t) {
   const checked = t.status === "done";
   const dueText = t.due_at ? formatRelativeDate(t.due_at) : "";
+  const gcalUrl = !checked && t.due_at ? buildGoogleCalUrl(`[Task] ${t.title}`, t.due_at, 30) : "";
+  const links = Array.isArray(t.related_notes) ? t.related_notes : [];
+  const linksHtml = links.length
+    ? `<div class="task-links">${links
+        .map(
+          (rn) =>
+            `<button type="button" class="note-link-chip" onclick="openEditModal('note', ${rn.id})" title="Semantic match score: ${rn.score}">📎 ${escapeHtml(rn.title)}</button>`
+        )
+        .join("")}</div>`
+    : "";
+
   return `
     <div class="row-card">
       <div class="row-left">
@@ -254,9 +332,12 @@ function renderTaskRow(t) {
             <span class="badge ${escapeHtml(t.priority)}">${escapeHtml(t.priority)}</span>
             ${dueText ? `<span title="${escapeHtml(t.due_at)}">${escapeHtml(dueText)}</span>` : ""}
           </div>
+          ${linksHtml}
         </div>
       </div>
       <div class="row-actions">
+        ${!checked ? `<button class="action-link" onclick="startFocusTimer(${t.id})" title="Start 25m focus session">▶ Focus</button>` : ""}
+        ${gcalUrl ? `<a class="action-link" href="${gcalUrl}" target="_blank" rel="noopener noreferrer" title="Add to Google Calendar">GCal</a>` : ""}
         <button class="action-link" onclick="openEditModal('task', ${t.id})">Edit</button>
         <button class="action-link danger" onclick="deleteEntity('tasks', ${t.id})">Delete</button>
       </div>
@@ -266,6 +347,7 @@ function renderTaskRow(t) {
 
 function renderReminderRow(r) {
   const rel = formatRelativeDate(r.remind_at);
+  const gcalUrl = !r.is_done ? buildGoogleCalUrl(r.message, r.remind_at, 15) : "";
   return `
     <div class="row-card ${r.is_overdue ? "overdue" : ""}">
       <div class="row-left">
@@ -280,6 +362,8 @@ function renderReminderRow(r) {
         </div>
       </div>
       <div class="row-actions">
+        ${!r.is_done ? `<button class="action-link" onclick="snoozeReminder(${r.id}, 10)">+10m</button>` : ""}
+        ${gcalUrl ? `<a class="action-link" href="${gcalUrl}" target="_blank" rel="noopener noreferrer" title="Add to Google Calendar">GCal</a>` : ""}
         <button class="action-link" onclick="openEditModal('reminder', ${r.id})">Edit</button>
         <button class="action-link danger" onclick="deleteEntity('reminders', ${r.id})">Delete</button>
       </div>
@@ -298,8 +382,37 @@ function renderCurrentView() {
     const upcoming = state.data.reminders.filter((r) => !r.is_done && !r.is_overdue && (!q || r.message.toLowerCase().includes(q)));
     const openTasks = state.data.tasks.filter((t) => t.status !== "done" && (!q || t.title.toLowerCase().includes(q)));
     const recentNotes = state.data.notes.filter((n) => !q || `${n.title} ${n.content}`.toLowerCase().includes(q)).slice(0, 4);
+    const brief = state.data.brief || { collisions: [], schedule_blocks: [] };
+    const collisionsHtml = (brief.collisions || [])
+      .map((c) => `<div class="collision-banner">⚠ ${escapeHtml(c.summary)}</div>`)
+      .join("");
+    const planHtml =
+      state.planOpen && (brief.schedule_blocks || []).length
+        ? `<div class="plan-blocks">${brief.schedule_blocks
+            .map(
+              (b) => `
+            <div class="plan-block-row">
+              <div><span class="plan-time">${escapeHtml(b.label)}</span> · ${escapeHtml(b.title)}</div>
+              <button type="button" class="action-link" onclick="startFocusTimer(${b.task_id})">▶ Start</button>
+            </div>`
+            )
+            .join("")}</div>`
+        : state.planOpen
+          ? `<div class="router-meta">No open tasks left to schedule today.</div>`
+          : "";
 
     workspaceContent.innerHTML = `
+      <div class="brief-card">
+        <div class="brief-top">
+          <span class="brief-metrics">Daily Triage · ${openTasks.length} open task(s) · ${upcoming.length} upcoming · ${overdue.length} overdue</span>
+          <div class="brief-actions">
+            <button type="button" class="undo-inline" onclick="toggleDailyPlan()">${state.planOpen ? "Hide Plan" : "Plan My Day"}</button>
+            <a href="/api/export/calendar.ics" download="relay-schedule.ics" class="undo-inline" style="text-decoration:none;">Export .ics</a>
+          </div>
+        </div>
+        ${collisionsHtml}
+        ${planHtml}
+      </div>
       ${
         overdue.length
           ? `<div class="section-block">
@@ -462,7 +575,64 @@ window.toggleTask = async (id, status) => {
 
 window.completeReminder = async (id) => {
   await api(`/api/reminders/${id}/complete`, { method: "POST" });
+  removeAlertToast(id);
   await syncState();
+};
+
+window.snoozeReminder = async (id, minutes = 10) => {
+  await api(`/api/reminders/${id}/snooze`, { method: "POST", body: JSON.stringify({ minutes }) });
+  removeAlertToast(id);
+  await syncState();
+};
+
+window.toggleDailyPlan = () => {
+  state.planOpen = !state.planOpen;
+  renderCurrentView();
+};
+
+// Focus Timer (25m Pomodoro)
+function updateFocusDisplay() {
+  if (!state.focus.taskId) {
+    focusWidget.classList.add("hidden");
+    return;
+  }
+  focusWidget.classList.remove("hidden");
+  focusTaskTitle.textContent = state.focus.title;
+  const mins = Math.floor(state.focus.secondsLeft / 60);
+  const secs = state.focus.secondsLeft % 60;
+  focusTimeDisplay.textContent = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  focusPauseBtn.textContent = state.focus.running ? "Pause" : "Resume";
+}
+
+function stopFocusInterval() {
+  if (state.focus.timerHandle) {
+    clearInterval(state.focus.timerHandle);
+    state.focus.timerHandle = null;
+  }
+}
+
+window.startFocusTimer = (taskId, minutes = 25) => {
+  const task = state.data.tasks.find((t) => t.id === taskId);
+  if (!task) return;
+  stopFocusInterval();
+  state.focus.taskId = task.id;
+  state.focus.title = task.title;
+  state.focus.secondsLeft = minutes * 60;
+  state.focus.running = true;
+  updateFocusDisplay();
+  Motion.fadeIn(focusWidget, 4);
+  state.focus.timerHandle = setInterval(() => {
+    if (!state.focus.running) return;
+    if (state.focus.secondsLeft > 0) {
+      state.focus.secondsLeft -= 1;
+      updateFocusDisplay();
+    } else {
+      stopFocusInterval();
+      state.focus.running = false;
+      playSoftChime();
+      focusTimeDisplay.textContent = "00:00";
+    }
+  }, 1000);
 };
 
 window.deleteEntity = async (resource, id) => {
@@ -661,13 +831,37 @@ async function streamToCopilot(text) {
   }
 }
 
-// Trace Drawer
+// Trace Drawer & Privacy X-Ray
+function renderXRayResult(xray) {
+  if (!xray) {
+    xrayResult.classList.add("hidden");
+    return;
+  }
+  const tokens = (xray.redactions || [])
+    .map((r) => `<span class="xray-token">${escapeHtml(r.masked)} → ${escapeHtml(r.placeholder)}</span>`)
+    .join(" ");
+  xrayResult.innerHTML = `
+    <div><strong>${xray.route === "cloud" ? "Cloud Route" : "Local Route (0B sent)"}</strong> · ${escapeHtml(xray.reason)}</div>
+    ${tokens ? `<div>${tokens}</div>` : `<div class="router-meta">No PII patterns detected.</div>`}
+    <div class="xray-diff">${escapeHtml(xray.scrubbed_preview || "")}</div>
+  `;
+  xrayResult.classList.remove("hidden");
+}
+
 function renderTraces() {
   const traces = state.data.traces || [];
   traceList.innerHTML = traces.length
     ? traces
-        .map(
-          (t) => `
+        .map((t) => {
+          const redactions = t.xray?.redactions || [];
+          const xrayTokens = redactions
+            .map((r) => `<span class="xray-token">${escapeHtml(r.masked)} → ${escapeHtml(r.placeholder)}</span>`)
+            .join(" ");
+          const xrayPreview =
+            redactions.length && t.xray?.scrubbed_preview
+              ? `<div class="xray-result"><div>${xrayTokens}</div><div class="xray-diff">${escapeHtml(t.xray.scrubbed_preview)}</div></div>`
+              : "";
+          return `
       <div class="trace-item">
         <div class="trace-item-top">
           <span>${t.route === "cloud" ? "Cloud Route" : "Local Route"} · ${escapeHtml(t.provider)}</span>
@@ -676,14 +870,15 @@ function renderTraces() {
         <div class="router-meta">${escapeHtml(t.reason)}</div>
         ${
           t.pii_count > 0
-            ? `<div class="row-meta"><span class="badge medium">${t.pii_count} PII scrubbed (${escapeHtml((t.pii_types || []).join(", "))})</span></div>`
+            ? `<div class="row-meta"><span class="badge medium">${t.pii_count} PII intercepted (${escapeHtml((t.pii_types || []).join(", "))})</span></div>`
             : ""
         }
+        ${xrayPreview}
         <div class="trace-code">${escapeHtml(JSON.stringify(t.steps, null, 2))}</div>
-      </div>`
-        )
+      </div>`;
+        })
         .join("")
-    : `<div class="empty-box">Send a message in Copilot to inspect live routing and tool traces.</div>`;
+    : `<div class="empty-box">Send a message in Copilot to inspect live routing, Privacy X-Ray diffs, and tool traces.</div>`;
 }
 
 function setTraceOpen(open) {
@@ -819,13 +1014,25 @@ function buildCmdItems(query) {
     { label: "Go to Reminders", meta: "View", run: () => switchView("reminders") },
     { label: "Go to Notes", meta: "View", run: () => switchView("notes") },
     { label: "Go to Activity Log", meta: "View", run: () => switchView("activity") },
-    { label: "Import WhatsApp Chat (.zip / .txt)", meta: "Action", run: () => openIngestModal() },
-    { label: "Toggle Trace Drawer", meta: "Action", run: () => traceToggleBtn.click() },
+    { label: "Import WhatsApp Chat, PDF or Image", meta: "Action", run: () => openIngestModal() },
+    { label: "Export Schedule (.ics / Google Calendar)", meta: "Action", run: () => { window.location.href = "/api/export/calendar.ics"; } },
+    { label: "Toggle Trace & Privacy X-Ray", meta: "Action", run: () => traceToggleBtn.click() },
     ...state.data.tasks.map((t) => ({ label: t.title, meta: `Task · ${t.priority}`, run: () => openEditModal("task", t.id) })),
     ...state.data.reminders.map((r) => ({ label: r.message, meta: `Reminder · ${formatRelativeDate(r.remind_at)}`, run: () => openEditModal("reminder", r.id) })),
     ...state.data.notes.map((n) => ({ label: n.title, meta: "Note", run: () => openEditModal("note", n.id) })),
   ];
-  return (q ? items.filter((x) => `${x.label} ${x.meta}`.toLowerCase().includes(q)) : items).slice(0, 10);
+  const filtered = q ? items.filter((x) => `${x.label} ${x.meta}`.toLowerCase().includes(q)) : items;
+  if (!q || !state.semanticResults.length) return filtered.slice(0, 10);
+
+  const seenLabels = new Set(filtered.map((i) => i.label.toLowerCase()));
+  const sem = state.semanticResults
+    .filter((hit) => !seenLabels.has(hit.title.toLowerCase()))
+    .map((hit) => ({
+      label: hit.title,
+      meta: `Semantic ${hit.entity_type} · ${Math.round(hit.score * 100)}%`,
+      run: () => openEditModal(hit.entity_type, hit.id),
+    }));
+  return [...filtered, ...sem].slice(0, 12);
 }
 
 function renderCmd() {
@@ -866,7 +1073,23 @@ cmdBackdrop.onclick = (e) => {
 };
 cmdInput.addEventListener("input", () => {
   state.cmdIdx = 0;
+  state.semanticResults = [];
   renderCmd();
+  const q = cmdInput.value.trim();
+  clearTimeout(cmdSemanticTimer);
+  if (q.length >= 3) {
+    cmdSemanticTimer = setTimeout(async () => {
+      try {
+        const res = await api(`/api/semantic/search?q=${encodeURIComponent(q)}&limit=5`);
+        if (cmdInput.value.trim() === q) {
+          state.semanticResults = res.results || [];
+          renderCmd();
+        }
+      } catch {
+        // Ignore transient semantic search failure
+      }
+    }, 120);
+  }
 });
 cmdInput.addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown") {
@@ -1088,9 +1311,130 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+// Live Reminder Alerts + Sound + Browser Notifications
+function saveAlertedKey(key) {
+  state.dismissedAlerts[key] = true;
+  localStorage.setItem("relay_dismissed_alerts", JSON.stringify(state.dismissedAlerts));
+}
+
+function removeAlertToast(remId) {
+  alertToastContainer.querySelectorAll(`[data-rem-id="${remId}"]`).forEach((el) => el.remove());
+}
+
+function showDueReminderToast(rem) {
+  const key = `${rem.id}:${rem.remind_at}`;
+  if (state.dismissedAlerts[key] || alertToastContainer.querySelector(`[data-alert-key="${CSS.escape(key)}"]`)) {
+    return;
+  }
+
+  playSoftChime();
+  if ("Notification" in window && Notification.permission === "granted") {
+    try {
+      new Notification("Relay Reminder Due", { body: rem.message });
+    } catch {
+      // Notification API blocked or unsupported in frame
+    }
+  }
+
+  const toast = document.createElement("div");
+  toast.className = "alert-toast";
+  toast.dataset.remId = String(rem.id);
+  toast.dataset.alertKey = key;
+  toast.innerHTML = `
+    <div class="alert-toast-title">Reminder Due · ${escapeHtml(formatRelativeDate(rem.remind_at))}</div>
+    <div class="alert-toast-msg">${escapeHtml(rem.message)}</div>
+    <div class="alert-toast-actions">
+      <button type="button" class="undo-inline js-done">Done ✓</button>
+      <button type="button" class="undo-inline js-snooze">Snooze 10m</button>
+      <button type="button" class="btn-text js-dismiss">Dismiss</button>
+    </div>
+  `;
+  toast.querySelector(".js-done").onclick = async () => {
+    saveAlertedKey(key);
+    await completeReminder(rem.id);
+  };
+  toast.querySelector(".js-snooze").onclick = async () => {
+    saveAlertedKey(key);
+    await snoozeReminder(rem.id, 10);
+  };
+  toast.querySelector(".js-dismiss").onclick = () => {
+    saveAlertedKey(key);
+    toast.remove();
+  };
+  alertToastContainer.appendChild(toast);
+  Motion.fadeIn(toast, 8);
+}
+
+function checkDueReminderAlerts() {
+  const nowMs = Date.now();
+  for (const rem of state.data.reminders || []) {
+    if (rem.is_done) continue;
+    const dueMs = new Date(rem.remind_at).getTime();
+    if (!Number.isNaN(dueMs) && dueMs <= nowMs) {
+      showDueReminderToast(rem);
+    }
+  }
+}
+
+function updateAlertsBtnLabel() {
+  if (!("Notification" in window)) {
+    alertsPermBtn.textContent = "🔔 In-App On";
+    return;
+  }
+  if (Notification.permission === "granted") {
+    alertsPermBtn.textContent = "🔔 Alerts On";
+    alertsPermBtn.classList.add("active");
+  } else {
+    alertsPermBtn.textContent = "🔔 Alerts";
+  }
+}
+
+alertsPermBtn.onclick = async () => {
+  if ("Notification" in window && Notification.permission !== "granted") {
+    await Notification.requestPermission();
+  }
+  updateAlertsBtnLabel();
+  playSoftChime();
+};
+
+focusPauseBtn.onclick = () => {
+  state.focus.running = !state.focus.running;
+  updateFocusDisplay();
+};
+document.getElementById("focusStopBtn").onclick = () => {
+  stopFocusInterval();
+  state.focus.taskId = null;
+  updateFocusDisplay();
+};
+document.getElementById("focusCompleteBtn").onclick = async () => {
+  const tid = state.focus.taskId;
+  stopFocusInterval();
+  state.focus.taskId = null;
+  updateFocusDisplay();
+  if (tid) await toggleTask(tid, "done");
+};
+
+document.getElementById("xraySampleBtn").onclick = () => {
+  xrayInput.value = "Summarize plan for alice@example.com or call 415-555-0192";
+  xrayForm.dispatchEvent(new Event("submit"));
+};
+xrayForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const prompt = xrayInput.value.trim();
+  if (!prompt) return;
+  const res = await api("/api/privacy/xray", {
+    method: "POST",
+    body: JSON.stringify({ prompt, routing_mode: state.routingMode }),
+  });
+  renderXRayResult(res);
+});
+
 (async function init() {
   applyTheme(state.theme);
   setCopilotOpen(state.copilotOpen);
+  updateAlertsBtnLabel();
   await syncState({ renderChat: true });
+  checkDueReminderAlerts();
   setInterval(() => syncState(), 20000);
+  setInterval(checkDueReminderAlerts, 5000);
 })();

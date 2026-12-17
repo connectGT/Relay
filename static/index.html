@@ -10,9 +10,9 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/static/styles.css?v=relay6" />
+  <link rel="stylesheet" href="/static/styles.css?v=relay7" />
   <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js" defer></script>
-  <script src="/static/app.js?v=relay6" defer></script>
+  <script src="/static/app.js?v=relay7" defer></script>
 </head>
 <body>
   <div class="app-layout">
@@ -49,6 +49,24 @@
       </div>
 
       <div class="sidebar-footer">
+        <div id="focusWidget" class="focus-widget hidden">
+          <div class="focus-widget-top">
+            <span class="focus-label">FOCUS TIMER</span>
+            <button id="focusStopBtn" type="button" class="btn-text" title="Stop timer">×</button>
+          </div>
+          <div id="focusTaskTitle" class="focus-task-title"></div>
+          <div id="focusTimeDisplay" class="focus-countdown">25:00</div>
+          <div class="focus-widget-actions">
+            <button id="focusPauseBtn" type="button" class="undo-inline">Pause</button>
+            <button id="focusCompleteBtn" type="button" class="undo-inline">Done ✓</button>
+          </div>
+        </div>
+
+        <div class="sidebar-quick-row">
+          <button id="alertsPermBtn" type="button" class="sidebar-mini-btn" title="Enable browser desktop alerts for due reminders">🔔 Alerts</button>
+          <a href="/api/export/calendar.ics" download="relay-schedule.ics" class="sidebar-mini-btn" title="Download Google Calendar / iCal (.ics)">📅 .ics</a>
+        </div>
+
         <div class="router-box">
           <div class="router-header">
             <span class="status-dot" id="privacyDot"></span>
@@ -82,7 +100,7 @@
           <button id="cmdBarBtn" class="btn-subtle" type="button" title="Command bar (Ctrl+K)">
             <span>⌘K</span>
           </button>
-          <button id="importChatBtn" class="btn-subtle" type="button" title="Import WhatsApp .zip / .txt or pasted chat">Import</button>
+          <button id="importChatBtn" class="btn-subtle" type="button" title="Import WhatsApp .zip/.txt, PDF, or screenshot image">Import</button>
           <button id="newItemBtn" class="btn-primary" type="button">+ New</button>
           <button id="themeToggleBtn" class="btn-subtle" type="button" title="Toggle Light / Dark theme">☾ Dark</button>
           <button id="traceToggleBtn" class="btn-subtle" type="button">Trace</button>
@@ -139,9 +157,20 @@
     <div class="trace-header">
       <div>
         <h3>Execution &amp; Router Trace</h3>
-        <p class="trace-sub">Routing decisions, PII scrubbing, external bytes, and tool steps</p>
+        <p class="trace-sub">Routing decisions, PII Privacy X-Ray, external bytes, and tool steps</p>
       </div>
       <button id="closeTraceBtn" class="btn-icon" type="button">×</button>
+    </div>
+    <div class="xray-box">
+      <div class="xray-head">
+        <span>Privacy X-Ray Simulator</span>
+        <button id="xraySampleBtn" type="button" class="btn-text">Try PII sample</button>
+      </div>
+      <form id="xrayForm" class="xray-form">
+        <input id="xrayInput" type="text" class="xray-input" placeholder="Test prompt with email, phone, or API key..." />
+        <button type="submit" class="btn-subtle">Inspect</button>
+      </form>
+      <div id="xrayResult" class="xray-result hidden"></div>
     </div>
     <div id="traceList" class="trace-body"></div>
   </aside>
@@ -182,23 +211,23 @@
     </div>
   </div>
 
-  <!-- Import WhatsApp Chat Modal -->
+  <!-- Import WhatsApp Chat / Document Modal -->
   <div id="ingestBackdrop" class="modal-backdrop hidden" aria-hidden="true">
     <div id="ingestModal" class="modal ingest-modal" role="dialog" aria-modal="true">
       <div class="modal-header">
         <div>
-          <h3>Import WhatsApp Chat</h3>
-          <p class="trace-sub">Extract tasks, reminders &amp; notes cleanly — skips already-imported messages on re-export</p>
+          <h3>Import Chat, PDF or Screenshot</h3>
+          <p class="trace-sub">Extract tasks, reminders &amp; notes cleanly — skips already-imported chat messages on re-export</p>
         </div>
         <button id="closeIngestBtn" class="btn-icon" type="button">×</button>
       </div>
 
       <form id="ingestForm" class="modal-form">
         <div id="ingestDropZone" class="drop-zone" tabindex="0">
-          <input id="ingestFileInput" type="file" accept=".zip,.txt,application/zip,text/plain" class="hidden" />
+          <input id="ingestFileInput" type="file" accept=".zip,.txt,.pdf,.png,.jpg,.jpeg,.webp,application/zip,application/pdf,image/*,text/plain" class="hidden" />
           <div id="ingestDropPrompt" class="drop-zone-text">
-            <strong>Drop WhatsApp <code>.zip</code> or <code>.txt</code> export</strong>
-            <span>or click to browse from your computer</span>
+            <strong>Drop WhatsApp <code>.zip</code> / <code>.txt</code>, <code>.pdf</code>, or screenshot image</strong>
+            <span>or click to browse (OCR runs 100% locally via Tesseract &amp; PyMuPDF)</span>
           </div>
           <div id="ingestFilePill" class="file-pill hidden">
             <span id="ingestFileName"></span>
@@ -230,5 +259,7 @@
       </form>
     </div>
   </div>
+  <!-- Live Reminder Alert Toasts -->
+  <div id="alertToastContainer" class="alert-toast-stack" aria-live="polite"></div>
 </body>
 </html>
