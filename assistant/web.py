@@ -46,11 +46,13 @@ class NoteUpdateRequest(BaseModel):
 class ReminderRequest(BaseModel):
     message: str = Field(..., min_length=1)
     remind_at: str = Field(..., min_length=1)
+    recurrence: str = Field(default="none")
 
 
 class ReminderUpdateRequest(BaseModel):
     message: str | None = None
     remind_at: str | None = None
+    recurrence: str | None = None
 
 
 class TaskRequest(BaseModel):
@@ -186,6 +188,11 @@ def create_app(
         ]
         stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
 
+        rrule_map = {
+            "daily": "RRULE:FREQ=DAILY",
+            "weekdays": "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+            "weekly": "RRULE:FREQ=WEEKLY",
+        }
         for rem in db.list_reminders(include_done=False):
             try:
                 start_dt = datetime.fromisoformat(rem["remind_at"])
@@ -201,6 +208,12 @@ def create_app(
                     f"DTEND:{end_dt.strftime('%Y%m%dT%H%M%S')}",
                     f"SUMMARY:{_ics_escape(rem['message'])}",
                     "DESCRIPTION:Scheduled via Relay Copilot",
+                ]
+            )
+            if rrule_map.get(rem.get("recurrence", "none")):
+                lines.append(rrule_map[rem["recurrence"]])
+            lines.extend(
+                [
                     "BEGIN:VALARM",
                     "TRIGGER:-PT10M",
                     "ACTION:DISPLAY",
@@ -427,18 +440,25 @@ def create_app(
     def create_reminder(payload: ReminderRequest) -> dict[str, Any]:
         try:
             iso = normalize_datetime(payload.remind_at)
+            rem, action_id = db.create_reminder(
+                payload.message, iso, recurrence=payload.recurrence
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        rem, action_id = db.create_reminder(payload.message, iso)
         return {"reminder": rem, "action_id": action_id}
 
     @application.patch("/api/reminders/{reminder_id}")
     def update_reminder(reminder_id: int, payload: ReminderUpdateRequest) -> dict[str, Any]:
         try:
             iso = normalize_datetime(payload.remind_at) if payload.remind_at else None
+            res = db.update_reminder(
+                reminder_id,
+                message=payload.message,
+                remind_at=iso,
+                recurrence=payload.recurrence,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        res = db.update_reminder(reminder_id, message=payload.message, remind_at=iso)
         if not res:
             raise HTTPException(status_code=404, detail="Reminder not found")
         rem, action_id = res

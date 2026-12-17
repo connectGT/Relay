@@ -15,6 +15,30 @@ from typing import Any, Iterator
 
 VALID_PRIORITIES = ("low", "medium", "high")
 VALID_STATUSES = ("todo", "done")
+VALID_RECURRENCES = ("none", "daily", "weekdays", "weekly")
+
+
+def _next_occurrence(remind_at: str, recurrence: str, ref_now: datetime | None = None) -> str:
+    """Compute next recurring reminder timestamp strictly in the future."""
+    now_dt = (ref_now or datetime.now()).replace(microsecond=0)
+    try:
+        base_dt = datetime.fromisoformat(remind_at).replace(microsecond=0)
+    except ValueError:
+        base_dt = now_dt
+
+    step_days = 7 if recurrence == "weekly" else 1
+    candidate = base_dt + timedelta(days=step_days)
+    if recurrence == "weekdays":
+        while candidate.weekday() >= 5:
+            candidate += timedelta(days=1)
+
+    while candidate <= now_dt:
+        candidate += timedelta(days=step_days)
+        if recurrence == "weekdays":
+            while candidate.weekday() >= 5:
+                candidate += timedelta(days=1)
+
+    return candidate.replace(microsecond=0).isoformat()
 
 
 def now_iso() -> str:
@@ -87,6 +111,7 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     message TEXT NOT NULL,
                     remind_at TEXT NOT NULL,
+                    recurrence TEXT NOT NULL DEFAULT 'none',
                     is_done INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
@@ -199,6 +224,15 @@ class Database:
                     "ALTER TABLE trace_events ADD COLUMN xray TEXT NOT NULL DEFAULT '{}'"
                 )
 
+            rem_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(reminders)").fetchall()
+            }
+            if "recurrence" not in rem_cols:
+                conn.execute(
+                    "ALTER TABLE reminders ADD COLUMN recurrence TEXT NOT NULL DEFAULT 'none'"
+                )
+
             # Backfill FTS5 if notes already exist
             notes_count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
             fts_count = conn.execute("SELECT COUNT(*) FROM notes_fts").fetchone()[0]
@@ -230,10 +264,12 @@ class Database:
     def _reminder_dict(row: sqlite3.Row, ref_now: str | None = None) -> dict[str, Any]:
         now = ref_now or now_iso()
         is_done = bool(row["is_done"])
+        rec = row["recurrence"] if "recurrence" in row.keys() and row["recurrence"] in VALID_RECURRENCES else "none"
         return {
             "id": row["id"],
             "message": row["message"],
             "remind_at": row["remind_at"],
+            "recurrence": rec,
             "is_done": is_done,
             "is_overdue": (not is_done) and (row["remind_at"] <= now),
             "created_at": row["created_at"],
@@ -405,22 +441,28 @@ class Database:
     # ------------------------------------------------------------------
     # Reminders CRUD
     # ------------------------------------------------------------------
-    def create_reminder(self, message: str, remind_at: str) -> tuple[dict[str, Any], int]:
+    def create_reminder(
+        self, message: str, remind_at: str, recurrence: str = "none"
+    ) -> tuple[dict[str, Any], int]:
+        rec = (recurrence or "none").strip().lower()
+        if rec not in VALID_RECURRENCES:
+            raise ValueError(f"Recurrence must be one of {VALID_RECURRENCES}")
         ts = now_iso()
         with self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO reminders (message, remind_at, is_done, created_at) VALUES (?, ?, 0, ?)",
-                (message.strip(), remind_at, ts),
+                "INSERT INTO reminders (message, remind_at, recurrence, is_done, created_at) VALUES (?, ?, ?, 0, ?)",
+                (message.strip(), remind_at, rec, ts),
             )
             row = conn.execute("SELECT * FROM reminders WHERE id = ?", (cur.lastrowid,)).fetchone()
             assert row is not None
             rem = self._reminder_dict(row, ts)
+            rec_label = f" ({rec})" if rec != "none" else ""
             action_id = self._record_action(
                 conn,
                 "reminder",
                 rem["id"],
                 "create",
-                f"Scheduled reminder '{rem['message']}'",
+                f"Scheduled reminder '{rem['message']}'{rec_label}",
                 after_state=rem,
             )
         return rem, action_id
@@ -447,17 +489,24 @@ class Database:
         return [self._reminder_dict(r, now) for r in rows]
 
     def update_reminder(
-        self, reminder_id: int, message: str | None = None, remind_at: str | None = None
+        self,
+        reminder_id: int,
+        message: str | None = None,
+        remind_at: str | None = None,
+        recurrence: str | None = None,
     ) -> tuple[dict[str, Any], int] | None:
         existing = self.get_reminder(reminder_id)
         if not existing:
             return None
         new_msg = message.strip() if message is not None else existing["message"]
         new_at = remind_at if remind_at is not None else existing["remind_at"]
+        new_rec = recurrence.strip().lower() if recurrence is not None else existing.get("recurrence", "none")
+        if new_rec not in VALID_RECURRENCES:
+            raise ValueError(f"Recurrence must be one of {VALID_RECURRENCES}")
         with self._connect() as conn:
             conn.execute(
-                "UPDATE reminders SET message = ?, remind_at = ? WHERE id = ?",
-                (new_msg, new_at, reminder_id),
+                "UPDATE reminders SET message = ?, remind_at = ?, recurrence = ? WHERE id = ?",
+                (new_msg, new_at, new_rec, reminder_id),
             )
             row = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
             assert row is not None
@@ -477,17 +526,31 @@ class Database:
         existing = self.get_reminder(reminder_id)
         if not existing:
             return None
+        rec = existing.get("recurrence", "none")
         with self._connect() as conn:
-            conn.execute("UPDATE reminders SET is_done = 1 WHERE id = ?", (reminder_id,))
-            row = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
-            assert row is not None
-            done = self._reminder_dict(row)
+            if rec != "none":
+                next_at = _next_occurrence(existing["remind_at"], rec)
+                conn.execute(
+                    "UPDATE reminders SET remind_at = ?, is_done = 0 WHERE id = ?",
+                    (next_at, reminder_id),
+                )
+                row = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+                assert row is not None
+                done = self._reminder_dict(row)
+                summary = f"Completed '{done['message']}' ({rec} · next {next_at})"
+            else:
+                conn.execute("UPDATE reminders SET is_done = 1 WHERE id = ?", (reminder_id,))
+                row = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+                assert row is not None
+                done = self._reminder_dict(row)
+                summary = f"Completed reminder '{done['message']}'"
+
             action_id = self._record_action(
                 conn,
                 "reminder",
                 reminder_id,
                 "complete",
-                f"Completed reminder '{done['message']}'",
+                summary,
                 before_state=existing,
                 after_state=done,
             )
@@ -735,19 +798,26 @@ class Database:
                     conn.execute("DELETE FROM reminders WHERE id = ?", (eid,))
                 elif action == "delete" and before:
                     conn.execute(
-                        "INSERT OR REPLACE INTO reminders (id, message, remind_at, is_done, created_at) VALUES (?, ?, ?, ?, ?)",
+                        "INSERT OR REPLACE INTO reminders (id, message, remind_at, recurrence, is_done, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                         (
                             before["id"],
                             before["message"],
                             before["remind_at"],
+                            before.get("recurrence", "none"),
                             1 if before.get("is_done") else 0,
                             before["created_at"],
                         ),
                     )
-                elif action in ("update", "complete") and before:
+                elif action in ("update", "complete", "snooze") and before:
                     conn.execute(
-                        "UPDATE reminders SET message = ?, remind_at = ?, is_done = ? WHERE id = ?",
-                        (before["message"], before["remind_at"], 1 if before.get("is_done") else 0, eid),
+                        "UPDATE reminders SET message = ?, remind_at = ?, recurrence = ?, is_done = ? WHERE id = ?",
+                        (
+                            before["message"],
+                            before["remind_at"],
+                            before.get("recurrence", "none"),
+                            1 if before.get("is_done") else 0,
+                            eid,
+                        ),
                     )
 
             elif etype == "task":

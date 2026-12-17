@@ -262,14 +262,7 @@ async function syncState({ renderChat = false } = {}) {
   }
 }
 
-function formatGCalDate(isoStr) {
-  const dt = new Date(isoStr);
-  if (Number.isNaN(dt.getTime())) return "";
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${dt.getFullYear()}${pad(dt.getMonth() + 1)}${pad(dt.getDate())}T${pad(dt.getHours())}${pad(dt.getMinutes())}${pad(dt.getSeconds())}`;
-}
-
-function buildGoogleCalUrl(title, startIso, durationMin = 15, details = "") {
+function buildGoogleCalUrl(title, startIso, durationMin = 15, details = "", recurrence = "none") {
   const start = new Date(startIso);
   if (Number.isNaN(start.getTime())) return "";
   const end = new Date(start.getTime() + durationMin * 60000);
@@ -282,6 +275,14 @@ function buildGoogleCalUrl(title, startIso, durationMin = 15, details = "") {
     dates: `${fmt(start)}/${fmt(end)}`,
     details: details || "Scheduled in Relay",
   });
+  const rruleMap = {
+    daily: "RRULE:FREQ=DAILY",
+    weekdays: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+    weekly: "RRULE:FREQ=WEEKLY",
+  };
+  if (rruleMap[recurrence]) {
+    params.set("recur", rruleMap[recurrence]);
+  }
   return `https://calendar.google.com/calendar/render?${params.toString()}`;
 }
 
@@ -347,7 +348,8 @@ function renderTaskRow(t) {
 
 function renderReminderRow(r) {
   const rel = formatRelativeDate(r.remind_at);
-  const gcalUrl = !r.is_done ? buildGoogleCalUrl(r.message, r.remind_at, 15) : "";
+  const rec = r.recurrence && r.recurrence !== "none" ? r.recurrence : "";
+  const gcalUrl = !r.is_done ? buildGoogleCalUrl(r.message, r.remind_at, 15, "", rec || "none") : "";
   return `
     <div class="row-card ${r.is_overdue ? "overdue" : ""}">
       <div class="row-left">
@@ -358,6 +360,7 @@ function renderReminderRow(r) {
           <div class="row-title ${r.is_done ? "done" : ""}">${escapeHtml(r.message)}</div>
           <div class="row-meta">
             <span title="${escapeHtml(r.remind_at)}">${r.is_overdue ? `Overdue · ${escapeHtml(rel)}` : escapeHtml(rel)}</span>
+            ${rec ? `<span class="badge recur">↻ ${escapeHtml(rec)}</span>` : ""}
           </div>
         </div>
       </div>
@@ -929,9 +932,16 @@ function renderModalFields(kind, existing = null) {
     const soon = new Date(Date.now() + 15 * 60000);
     const localIso = new Date(soon.getTime() - soon.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
     const val = existing?.remind_at ? existing.remind_at.slice(0, 16) : localIso;
+    const rec = existing?.recurrence || "none";
     modalFields.innerHTML = `
       <div class="field"><label>Message</label><input name="message" required value="${escapeHtml(existing?.message || "")}" placeholder="Review presentation notes" /></div>
       <div class="field"><label>When</label><input name="remind_at" type="datetime-local" required value="${escapeHtml(val)}" /></div>
+      <div class="field"><label>Repeat</label><select name="recurrence">
+        <option value="none" ${rec === "none" ? "selected" : ""}>Does not repeat</option>
+        <option value="daily" ${rec === "daily" ? "selected" : ""}>Daily</option>
+        <option value="weekdays" ${rec === "weekdays" ? "selected" : ""}>Weekdays (Mon–Fri)</option>
+        <option value="weekly" ${rec === "weekly" ? "selected" : ""}>Weekly</option>
+      </select></div>
     `;
   } else {
     modalFields.innerHTML = `
@@ -986,7 +996,11 @@ document.getElementById("itemForm").addEventListener("submit", async (e) => {
     if (ed) await api(`/api/tasks/${ed.id}`, { method: "PATCH", body: JSON.stringify(payload) });
     else await api("/api/tasks", { method: "POST", body: JSON.stringify(payload) });
   } else if (state.modalKind === "reminder") {
-    const payload = { message: fd.get("message"), remind_at: fd.get("remind_at") };
+    const payload = {
+      message: fd.get("message"),
+      remind_at: fd.get("remind_at"),
+      recurrence: fd.get("recurrence") || "none",
+    };
     if (ed) await api(`/api/reminders/${ed.id}`, { method: "PATCH", body: JSON.stringify(payload) });
     else await api("/api/reminders", { method: "POST", body: JSON.stringify(payload) });
   } else {

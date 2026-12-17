@@ -147,3 +147,43 @@ def test_pdf_and_screenshot_ingest_with_semantic_links_brief_snooze_xray_and_ics
     assert "BEGIN:VEVENT" in ics.text
     assert "BEGIN:VALARM" in ics.text
     assert "Final rehearsal" in ics.text
+
+
+def test_recurring_reminders_advance_undo_and_emit_rrule(tmp_path: Path) -> None:
+    client = TestClient(create_app(settings=_settings(tmp_path / "recur.db"), local_client=LocalRuleClient()))
+
+    past_time = (datetime.now() - timedelta(days=1)).replace(hour=9, minute=30, second=0, microsecond=0).isoformat()
+    created = client.post(
+        "/api/reminders",
+        json={"message": "Daily internship log", "remind_at": past_time, "recurrence": "daily"},
+    )
+    assert created.status_code == 200
+    rem = created.json()["reminder"]
+    assert rem["recurrence"] == "daily"
+
+    # Completing recurring reminder advances remind_at strictly into the future instead of marking done
+    completed = client.post(f"/api/reminders/{rem['id']}/complete")
+    assert completed.status_code == 200
+    nxt = completed.json()["reminder"]
+    assert nxt["is_done"] is False
+    assert nxt["remind_at"] > datetime.now().isoformat()
+    assert nxt["remind_at"].endswith("09:30:00")
+
+    # 1-click Undo restores previous occurrence timestamp
+    assert client.post("/api/undo").status_code == 200
+    restored = client.get("/api/reminders").json()["reminders"][0]
+    assert restored["remind_at"] == past_time
+
+    # Natural language LocalRuleClient recurrence parsing + ICS RRULE
+    chat = client.post(
+        "/api/chat",
+        json={"message": "Remind me every weekday at 10am to check emails", "routing_mode": "local"},
+    )
+    assert chat.status_code == 200
+    rems = client.get("/api/reminders").json()["reminders"]
+    wk = next(r for r in rems if "check emails" in r["message"].lower())
+    assert wk["recurrence"] == "weekdays"
+
+    ics = client.get("/api/export/calendar.ics").text
+    assert "RRULE:FREQ=DAILY" in ics
+    assert "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR" in ics

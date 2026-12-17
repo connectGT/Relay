@@ -373,11 +373,10 @@ class LocalRuleClient:
             m = re.search(r"(?:about|for)\s+(.+)$", text, re.I)
             return self._call("search_notes", {"query": m.group(1).strip() if m else ""})
 
-        if m := re.match(r"^remind\s+me\s+(?:to\s+)?(.+?)\s+(?:in\s+(\d+)\s*(min|minute|minutes|hour|hours))$", text, re.I):
-            msg, amount, unit = m.group(1), int(m.group(2)), m.group(3).lower()
-            delta = timedelta(hours=amount) if "hour" in unit else timedelta(minutes=amount)
-            remind_at = (datetime.now() + delta).replace(microsecond=0).isoformat()
-            return self._call("create_reminder", {"message": msg.strip(), "remind_at": remind_at})
+        if m := re.match(r"^remind\s+me\b\s*(.+)$", text, re.I):
+            parsed = self._parse_reminder_intent(m.group(1))
+            if parsed:
+                return self._call("create_reminder", parsed)
 
         if m := re.match(r"^delete\s+reminder\s+(.+)$", text, re.I):
             target = m.group(1).strip().strip("'\"")
@@ -428,6 +427,60 @@ class LocalRuleClient:
             ),
             bytes_sent=0,
         )
+
+    @staticmethod
+    def _parse_reminder_intent(rest: str) -> dict[str, Any] | None:
+        lower = rest.lower()
+        rec = "none"
+        freq_patterns = (
+            (r"\b(?:every\s+weekdays?|weekdays)\b", "weekdays"),
+            (r"\b(?:every\s+week|weekly)\b", "weekly"),
+            (r"\b(?:every\s+days?|daily)\b", "daily"),
+        )
+        cleaned = rest
+        for pat, rec_val in freq_patterns:
+            if re.search(pat, lower):
+                rec = rec_val
+                cleaned = re.sub(pat, " ", cleaned, flags=re.I)
+                break
+
+        now_dt = datetime.now().replace(second=0, microsecond=0)
+        remind_at: str | None = None
+
+        if rel_m := re.search(r"\bin\s+(\d+)\s*(min|minute|minutes|hour|hours)\b", cleaned, re.I):
+            amt = int(rel_m.group(1))
+            delta = timedelta(hours=amt) if "hour" in rel_m.group(2).lower() else timedelta(minutes=amt)
+            remind_at = (now_dt + delta).isoformat()
+            cleaned = cleaned[: rel_m.start()] + " " + cleaned[rel_m.end() :]
+        else:
+            tomorrow = bool(re.search(r"\btomorrow\b", cleaned, re.I))
+            cleaned = re.sub(r"\b(?:tomorrow|today)\b", " ", cleaned, flags=re.I)
+            t_m = re.search(r"\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", cleaned, re.I) or re.search(
+                r"\bat\s+(\d{1,2}):(\d{2})\b", cleaned, re.I
+            )
+            if t_m:
+                hour = int(t_m.group(1))
+                minute = int(t_m.group(2) or 0)
+                ampm = (t_m.group(3) or "").lower() if t_m.lastindex and t_m.lastindex >= 3 else ""
+                if ampm == "pm" and hour != 12:
+                    hour += 12
+                elif ampm == "am" and hour == 12:
+                    hour = 0
+                if 0 <= hour <= 23 and 0 <= minute <= 59:
+                    target = (now_dt + timedelta(days=1 if tomorrow else 0)).replace(hour=hour, minute=minute)
+                    if not tomorrow and target <= now_dt:
+                        target += timedelta(days=1)
+                    remind_at = target.isoformat()
+                    cleaned = cleaned[: t_m.start()] + " " + cleaned[t_m.end() :]
+
+        if not remind_at:
+            return None
+
+        msg = re.sub(r"\s+", " ", cleaned).strip()
+        msg = re.sub(r"^(?:to\s+|about\s+)", "", msg, flags=re.I).strip(" ,.-")
+        if not msg:
+            return None
+        return {"message": msg, "remind_at": remind_at, "recurrence": rec}
 
     @staticmethod
     def _call(name: str, arguments: dict[str, Any]) -> LLMResponse:

@@ -529,6 +529,12 @@ body {
   border-color: transparent;
 }
 
+.badge.recur {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+
 .row-actions {
   display: flex;
   align-items: center;

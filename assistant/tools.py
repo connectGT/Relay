@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 from dateutil import parser as date_parser
 
-from assistant.database import VALID_PRIORITIES, VALID_STATUSES, Database, now_iso
+from assistant.database import VALID_PRIORITIES, VALID_RECURRENCES, VALID_STATUSES, Database, now_iso
 
 
 def normalize_datetime(value: str) -> str:
@@ -147,12 +147,17 @@ class ToolRegistry:
             Tool(
                 name="create_reminder",
                 label="Scheduled reminder",
-                description="Create a time-based reminder using ISO-8601 datetime.",
+                description="Create a time-based reminder using ISO-8601 datetime and optional recurrence.",
                 parameters={
                     "type": "object",
                     "properties": {
                         "message": {"type": "string", "description": "Reminder message."},
                         "remind_at": {"type": "string", "description": "ISO-8601 datetime string."},
+                        "recurrence": {
+                            "type": "string",
+                            "enum": list(VALID_RECURRENCES),
+                            "description": "Optional repeat interval: none, daily, weekdays, or weekly.",
+                        },
                     },
                     "required": ["message", "remind_at"],
                 },
@@ -304,11 +309,15 @@ class ToolRegistry:
             return {"status": "error", "error": "Note not found."}
         return {"status": "ok", "action_id": action_id, "deleted_note_id": int(note_id)}
 
-    def _create_reminder(self, message: str, remind_at: str) -> dict[str, Any]:
+    def _create_reminder(
+        self, message: str, remind_at: str, recurrence: str = "none"
+    ) -> dict[str, Any]:
         if not str(message).strip():
             raise ValueError("Reminder message cannot be empty.")
         iso = normalize_datetime(remind_at)
-        rem, action_id = self.db.create_reminder(message=message, remind_at=iso)
+        rem, action_id = self.db.create_reminder(
+            message=message, remind_at=iso, recurrence=recurrence
+        )
         return {"status": "ok", "action_id": action_id, "reminder": rem, "current_time": now_iso()}
 
     def _list_reminders(
