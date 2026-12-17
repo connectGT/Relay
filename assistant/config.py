@@ -99,7 +99,7 @@ class Settings:
             if (model and explicit_provider in ("ollama", "demo"))
             else os.getenv("LOCAL_MODEL") or DEFAULT_MODELS[local_provider]
         ).strip()
-        ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+        ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 
         env_db = os.getenv("ASSISTANT_DB_PATH")
         raw_db = db_path if db_path is not None else (env_db or PROJECT_ROOT / "data" / "assistant.db")

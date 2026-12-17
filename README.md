@@ -4,7 +4,7 @@
 
 1. **Hybrid Privacy & Complexity Router (`assistant/router.py`)**
    - Evaluates each prompt for PII (`email`, `phone`, `ssn`, `card`, `credential`, sensitive keywords) and reasoning complexity.
-   - Keeps sensitive or simple single-intent queries **100% local** (`0B sent externally`) via Ollama or the local engine.
+   - Keeps sensitive or simple single-intent queries **100% local** (`0B sent externally`) via Ollama (`qwen2.5:7b`) or the on-device rule engine.
    - Escalates complex multi-step queries to **Gemini / OpenAI** only after deterministic PII scrubbing (`[EMAIL_1]`, `[PHONE_1]`), restoring tokens locally on tool execution and response rendering.
    - Surfaces per-turn badges (`Local · 0B sent · 12ms` vs `Cloud · 1 PII scrubbed · 340ms`) and a live **Execution & Router Trace Drawer**.
 
@@ -14,13 +14,27 @@
 
 ## Quick Start
 
+### 1-Click Windows Launcher
+Double-click [`start_relay.bat`](start_relay.bat) to start Ollama (if installed), launch FastAPI at **http://127.0.0.1:8000**, and open your browser automatically.
+
+### Manual Setup (Offline Ollama `qwen2.5:7b` or Demo Mode)
+
 ```bash
-cd ai-personal-assistant
+cd Relay
 pip install -r requirements.txt
-python run_web.py --provider demo
+copy .env.example .env
+
+# Pull local model once (after installing Ollama):
+ollama pull qwen2.5:7b
+
+# Run with local config (.env) or --provider demo without Ollama:
+python run_web.py
 ```
 
-Open **http://127.0.0.1:8000** (or copy `.env.example` to `.env` and set `GEMINI_API_KEY` / `OPENAI_API_KEY` / Ollama to enable live hybrid cloud + local routing).
+Open **http://127.0.0.1:8000** (or set `GEMINI_API_KEY` / `OPENAI_API_KEY` in `.env` with `ROUTING_MODE=auto` to enable hybrid cloud + local routing).
+
+## Study & Viva Guide
+See [`docs/Relay_Study_and_Viva_Guide.pdf`](docs/Relay_Study_and_Viva_Guide.pdf) for the architecture walkthrough, glossary, team role split, viva Q&A, and 3-minute demo script.
 
 ## Tests
 

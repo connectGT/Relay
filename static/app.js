@@ -31,6 +31,7 @@ const routerStatusLabel = document.getElementById("routerStatusLabel");
 const privacyDot = document.getElementById("privacyDot");
 const themeToggleBtn = document.getElementById("themeToggleBtn");
 const copilotPane = document.getElementById("copilotPane");
+const copilotToggleBtn = document.getElementById("copilotToggleBtn");
 const copilotMessages = document.getElementById("copilotMessages");
 const copilotForm = document.getElementById("copilotForm");
 const copilotInput = document.getElementById("copilotInput");
@@ -671,26 +672,35 @@ function renderTraces() {
     : `<div class="empty-box">Send a message in Copilot to inspect live routing and tool traces.</div>`;
 }
 
-traceToggleBtn.onclick = () => {
-  state.traceOpen = !state.traceOpen;
-  traceDrawer.classList.toggle("hidden", !state.traceOpen);
-  traceDrawer.setAttribute("aria-hidden", String(!state.traceOpen));
-  traceToggleBtn.classList.toggle("active-toggle", state.traceOpen);
-  if (state.traceOpen) {
+function setTraceOpen(open) {
+  state.traceOpen = open;
+  traceDrawer.classList.toggle("hidden", !open);
+  traceDrawer.setAttribute("aria-hidden", String(!open));
+  traceToggleBtn.classList.toggle("active-toggle", open);
+  if (open) {
     renderTraces();
     Motion.fadeIn(traceDrawer, 0);
   }
-};
-document.getElementById("closeTraceBtn").onclick = () => traceToggleBtn.click();
+}
 
-// Collapse Copilot
-document.getElementById("collapseCopilotBtn").onclick = () => {
-  state.copilotOpen = false;
-  copilotPane.classList.add("hidden");
-};
-document.getElementById("copilotToggleBtn").onclick = () => {
-  state.copilotOpen = !state.copilotOpen;
-  copilotPane.classList.toggle("hidden", !state.copilotOpen);
+function setCopilotOpen(open) {
+  state.copilotOpen = open;
+  copilotPane.classList.toggle("hidden", !open);
+  copilotToggleBtn.classList.toggle("active-toggle", open);
+}
+
+traceToggleBtn.onclick = () => setTraceOpen(!state.traceOpen);
+document.getElementById("closeTraceBtn").onclick = () => setTraceOpen(false);
+
+// Collapse / Toggle Copilot
+document.getElementById("collapseCopilotBtn").onclick = () => setCopilotOpen(false);
+copilotToggleBtn.onclick = () => {
+  if (state.traceOpen) {
+    setTraceOpen(false);
+    setCopilotOpen(true);
+    return;
+  }
+  setCopilotOpen(!state.copilotOpen);
 };
 
 // Create / Edit Modal
@@ -924,6 +934,7 @@ document.addEventListener("keydown", (e) => {
 
 (async function init() {
   applyTheme(state.theme);
+  setCopilotOpen(state.copilotOpen);
   await syncState({ renderChat: true });
   setInterval(() => syncState(), 20000);
 })();
