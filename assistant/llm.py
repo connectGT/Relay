@@ -260,7 +260,7 @@ def _extract_tool_calls_from_text(
 class OllamaClient:
     """Local Ollama /api/chat client (0B sent externally)."""
 
-    def __init__(self, settings: Settings, timeout: float = 60.0) -> None:
+    def __init__(self, settings: Settings, timeout: float = 120.0) -> None:
         self.settings = settings
         self.timeout = timeout
         self.provider_name = "ollama"
@@ -289,6 +289,7 @@ class OllamaClient:
             "messages": wire_messages,
             "tools": registry.to_openai_tools(),
             "stream": False,
+            "keep_alive": "15m",
         }
         try:
             with httpx.Client(timeout=self.timeout) as client:
