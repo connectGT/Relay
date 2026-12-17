@@ -28,6 +28,9 @@
 ### 1-Click Windows Launcher
 Double-click [`start_relay.bat`](start_relay.bat) to start Ollama (if installed), launch FastAPI at **http://127.0.0.1:8000**, and open your browser automatically.
 
+### Private Phone Access (Zero Public Exposure via Tailscale)
+Double-click [`share_private_tailscale.bat`](share_private_tailscale.bat) to install/connect **Tailscale** and expose `127.0.0.1:8000` strictly to **your own signed-in devices** over encrypted `https://<machine>.ts.net` (`tailscale serve` — never public `funnel`). Open that private HTTPS URL on your phone to install Relay as an offline-ready PWA.
+
 ### Manual Setup (Offline Ollama `qwen2.5:7b` or Demo Mode)
 
 ```bash

@@ -302,7 +302,11 @@ def create_app(
             except (ValueError, LLMError) as exc:
                 yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
 
-        return StreamingResponse(_events(), media_type="text/event-stream")
+        return StreamingResponse(
+            _events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @application.post("/api/approvals/{approval_id}/confirm")
     def confirm_approval(approval_id: str) -> dict[str, Any]:
